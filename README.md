@@ -358,11 +358,12 @@ tests/                   # 单元测试与 FakeProvider
 
 ## Roadmap
 
-- ESXi / vCenter Provider（pyvmomi + WebMKS/VNC）
-- VirtualBox 真机集成测试（Windows/Linux Guest、Guest Additions）
-- Linux/macOS 宿主机验证
-- VMware 多显示器截图与显示选择
-- 可选 HTTP 传输与远程部署模式
+完整升级规划、验收标准和优先级见 [ROADMAP.md](ROADMAP.md)。
+
+- **v0.2 可信赖的主线**：双 Provider 真机认证、Guest 命令加固、控制台会话可靠性、Agent 契约、深度诊断、CI
+- **v0.3 Agent 原生体验**：文件传输、进程管理、快照生命周期、等待辅助、进度/取消、资源/提示词、审计、setup 向导
+- **v0.4 多后端与分发**：ESXi/vCenter、批量操作、PyPI / `uvx` / PyInstaller、英文文档
+- **v1.0 稳定版**：接口冻结、schema 迁移、安全审查、兼容性矩阵
 
 ---
 
