@@ -1,0 +1,764 @@
+"""High-level orchestration shared by MCP tools and the CLI."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+from PIL import Image as PILImage
+
+from ..config import (
+    AppConfig,
+    VMConfig,
+    append_vms_to_config,
+    ensure_state_dir,
+    load_config,
+    resolve_config_path,
+)
+from ..credentials import CredentialStore
+from ..errors import ErrorCode, VMError
+from ..jobs import TaskStore
+from ..models import (
+    ConsoleAction,
+    Frame,
+    GuestJobHandle,
+    ProviderKind,
+    TaskKind,
+    TaskRecord,
+    TaskState,
+    utc_now,
+)
+from ..providers import create_provider, discover_all, provider_availability
+from ..providers.base import BaseProvider, ProviderContext
+
+logger = logging.getLogger("vm_mcp.lab")
+
+_READ_ONLY_ACTIONS = {"status", "tools_status", "ip", "snapshot_list"}
+_POWER_ACTIONS = {
+    "start",
+    "shutdown",
+    "power_off",
+    "reboot",
+    "pause",
+    "resume",
+    "suspend",
+    "save_state",
+}
+_SNAPSHOT_ACTIONS = {"snapshot_create", "snapshot_restore", "snapshot_delete"}
+_DESTRUCTIVE_ACTIONS = {"power_off", "snapshot_restore", "snapshot_delete"}
+
+
+@dataclass
+class Observation:
+    id: str
+    vm: str
+    frame: Frame
+    created_at: float
+    mode: str = "console"
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def meta(self) -> dict[str, Any]:
+        payload = {
+            "ok": True,
+            "vm": self.vm,
+            "observation_id": self.id,
+            "width": self.frame.width,
+            "height": self.frame.height,
+            "format": self.frame.format,
+            "captured_at": self.frame.captured_at.isoformat(),
+        }
+        payload.update(self.extra)
+        return payload
+
+
+class LabService:
+    def __init__(self, config_path: str | Path | None = None) -> None:
+        self.config_path = resolve_config_path(config_path)
+        self.config: AppConfig = load_config(self.config_path)
+        self.state_dir = ensure_state_dir(self.config.server.resolved_state_dir())
+        self.credentials = CredentialStore()
+        self.tasks = TaskStore(self.state_dir)
+        self.tasks.mark_incomplete_operations_unknown()
+        self.tasks.cleanup()
+
+        self._providers: dict[str, BaseProvider] = {}
+        self._provider_lock = threading.Lock()
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._observations: dict[str, Observation] = {}
+        self._background: set[asyncio.Task[Any]] = set()
+        self._command_workers: dict[str, asyncio.Task[Any]] = {}
+
+    # --------------------------------------------------------------- lifecycle
+    async def reload(self) -> dict[str, Any]:
+        old_count = len(self.config.vms)
+        await self.close_providers()
+        self.config = load_config(self.config_path)
+        new_state_dir = ensure_state_dir(self.config.server.resolved_state_dir())
+        if new_state_dir != self.state_dir:
+            self.tasks.close()
+            self.state_dir = new_state_dir
+            self.tasks = TaskStore(self.state_dir)
+        self._locks.clear()
+        self._observations.clear()
+        return {
+            "ok": True,
+            "config_path": str(self.config_path),
+            "state_dir": str(self.state_dir),
+            "vms_before": old_count,
+            "vms_after": len(self.config.vms),
+            "message": "配置与凭据已重新加载，控制台观察编号已失效。",
+        }
+
+    async def close_providers(self) -> None:
+        providers = list(self._providers.values())
+        self._providers.clear()
+        for provider in providers:
+            try:
+                await provider.close()
+            except Exception:
+                logger.debug("关闭 Provider 失败", exc_info=True)
+
+    async def aclose(self) -> None:
+        for task in list(self._background):
+            task.cancel()
+        await asyncio.gather(*self._background, return_exceptions=True)
+        await self.close_providers()
+        self.tasks.close()
+
+    # ----------------------------------------------------------------- helpers
+    def vm(self, name: str) -> VMConfig:
+        return self.config.vm(name)
+
+    def provider(self, name: str) -> BaseProvider:
+        vm = self.vm(name)
+        key = vm.name.lower()
+        provider = self._providers.get(key)
+        if provider is not None:
+            return provider
+        with self._provider_lock:
+            provider = self._providers.get(key)
+            if provider is None:
+                context = ProviderContext(
+                    vm=vm,
+                    server=self.config.server,
+                    credentials=self.credentials,
+                    state_dir=self.state_dir,
+                )
+                provider = create_provider(context)
+                self._providers[key] = provider
+        return provider
+
+    def _lock(self, vm_name: str) -> asyncio.Lock:
+        key = vm_name.lower()
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
+
+    def _track(self, coroutine) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coroutine)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return task
+
+    def _invalidate_observation(self, vm_name: str) -> None:
+        self._observations.pop(vm_name.lower(), None)
+
+    def _set_observation(self, vm_name: str, frame: Frame, mode: str = "console") -> Observation:
+        observation = Observation(
+            id=uuid.uuid4().hex,
+            vm=vm_name,
+            frame=frame,
+            created_at=time.time(),
+            mode=mode,
+        )
+        self._observations[vm_name.lower()] = observation
+        return observation
+
+    def _validate_observation(self, vm_name: str, observation_id: str) -> Observation:
+        current = self._observations.get(vm_name.lower())
+        if current is None or current.id != observation_id:
+            raise VMError(
+                ErrorCode.STALE_OBSERVATION,
+                "观察编号已过期或不属于该虚拟机",
+                remediation="重新调用 console_observe，获取最新的 observation_id。",
+            )
+        return current
+
+    @staticmethod
+    def _encode_frame(frame: Frame, fmt: str, max_width: int | None) -> Frame:
+        fmt = (fmt or "png").lower()
+        if fmt not in {"png", "jpeg", "jpg"}:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, f"不支持的截图格式: {fmt}")
+        if max_width is not None and not 64 <= max_width <= 4096:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "max_width 必须在 64-4096 之间")
+        needs_resize = max_width is not None and frame.width > max_width
+        if fmt == "png" and not needs_resize:
+            return frame
+
+        with PILImage.open(BytesIO(frame.data)) as source:
+            image = source.convert("RGB")
+            try:
+                if needs_resize:
+                    ratio = max_width / image.width
+                    image = image.resize((max_width, int(image.height * ratio)))
+                output = BytesIO()
+                if fmt == "png":
+                    image.save(output, format="PNG")
+                    actual_format = "png"
+                else:
+                    image.save(output, format="JPEG", quality=85)
+                    actual_format = "jpeg"
+                data = output.getvalue()
+                width, height = image.size
+            finally:
+                image.close()
+        return Frame(data=data, width=width, height=height, format=actual_format)
+
+    async def _capture_locked(
+        self,
+        vm: VMConfig,
+        provider: BaseProvider,
+        fmt: str,
+        max_width: int | None,
+    ) -> Observation:
+        frame = await provider.console_observe(display=vm.console.display)
+        frame = self._encode_frame(frame, fmt, max_width)
+        return self._set_observation(vm.name, frame)
+
+    # ------------------------------------------------------------------ status
+    async def lab_status(self, vm_name: str | None = None) -> dict[str, Any]:
+        vm_configs = [self.vm(vm_name)] if vm_name else list(self.config.vms)
+
+        async def describe(vm: VMConfig) -> dict[str, Any]:
+            provider = self.provider(vm.name)
+            item: dict[str, Any] = {
+                "name": vm.name,
+                "provider": vm.provider.value,
+                "os": vm.os,
+                "configured_path": vm.path,
+                "configured_uuid": vm.uuid,
+                "capabilities": provider.capabilities().to_dict(),
+            }
+            try:
+                status = await asyncio.wait_for(provider.status(), timeout=20)
+                item["runtime"] = status.to_dict()
+            except TimeoutError:
+                item["runtime"] = {"error": "状态查询超时"}
+            except VMError as exc:
+                item["runtime"] = {"error": exc.to_dict()["error"]}
+            except Exception as exc:  # pragma: no cover - 本机环境相关
+                item["runtime"] = {"error": str(exc)}
+            return item
+
+        vms = await asyncio.gather(*(describe(vm) for vm in vm_configs))
+        return {
+            "ok": True,
+            "config_path": str(self.config_path),
+            "state_dir": str(self.state_dir),
+            "providers": [item.to_dict() for item in provider_availability()],
+            "vms": vms,
+        }
+
+    # --------------------------------------------------------------- discovery
+    async def discover(
+        self,
+        providers: list[str] | None = None,
+        register: bool = False,
+        search_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        discovered = await discover_all(providers, search_paths)
+        registered: list[dict[str, Any]] = []
+
+        if register:
+            existing_names = {vm.name.lower() for vm in self.config.vms}
+            existing_paths = {
+                str(Path(vm.path)).lower() for vm in self.config.vms if vm.path
+            }
+            existing_uuids = {vm.uuid.lower() for vm in self.config.vms if vm.uuid}
+            new_vms: list[VMConfig] = []
+            for item in discovered:
+                if item.path and str(Path(item.path)).lower() in existing_paths:
+                    continue
+                if item.uuid and item.uuid.lower() in existing_uuids:
+                    continue
+                name = item.name
+                if name.lower() in existing_names:
+                    name = f"{name} ({item.provider})"
+                if name.lower() in existing_names:
+                    name = f"{name}-{item.uuid[:8] if item.uuid else len(new_vms)}"
+                try:
+                    if item.provider == ProviderKind.VMWARE.value and item.path:
+                        config = VMConfig(
+                            name=name,
+                            provider=ProviderKind.VMWARE,
+                            path=item.path,
+                            os=item.os_type,
+                        )
+                    elif item.provider == ProviderKind.VIRTUALBOX.value and item.uuid:
+                        config = VMConfig(
+                            name=name,
+                            provider=ProviderKind.VIRTUALBOX,
+                            uuid=item.uuid,
+                            os=item.os_type,
+                        )
+                    else:
+                        continue
+                except Exception as exc:
+                    logger.warning("跳过无法注册的虚拟机 %s: %s", item.name, exc)
+                    continue
+                new_vms.append(config)
+                existing_names.add(name.lower())
+
+            if new_vms:
+                append_vms_to_config(new_vms, self.config_path)
+                await self.reload()
+                registered = [vm.to_dict() for vm in new_vms]
+
+        return {
+            "ok": True,
+            "discovered": [item.to_dict() for item in discovered],
+            "registered": registered,
+            "register_note": (
+                "已注册的虚拟机需要在配置文件中填写 guest_user，并通过 "
+                "vm-mcp credential set <vm> 保存密码。"
+                if registered
+                else None
+            ),
+        }
+
+    # ----------------------------------------------------------------- console
+    async def observe(
+        self,
+        vm_name: str,
+        fmt: str = "png",
+        max_width: int | None = None,
+    ) -> Observation:
+        vm = self.vm(vm_name)
+        provider = self.provider(vm_name)
+        async with self._lock(vm_name):
+            return await self._capture_locked(vm, provider, fmt, max_width)
+
+    async def console_action(
+        self,
+        vm_name: str,
+        observation_id: str,
+        action: ConsoleAction,
+        fmt: str = "png",
+        max_width: int | None = None,
+    ) -> Observation:
+        vm = self.vm(vm_name)
+        provider = self.provider(vm_name)
+        async with self._lock(vm_name):
+            self._validate_observation(vm_name, observation_id)
+            await provider.console_input(action)
+            self._invalidate_observation(vm_name)
+            return await self._capture_locked(vm, provider, fmt, max_width)
+
+    async def console_batch(
+        self,
+        vm_name: str,
+        observation_id: str,
+        actions: list[ConsoleAction],
+        interval_ms: int = 100,
+        stop_on_error: bool = True,
+        fmt: str = "png",
+        max_width: int | None = None,
+    ) -> Observation:
+        if not 1 <= len(actions) <= 50:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "console_batch 一次需要 1-50 个动作")
+        if not 0 <= interval_ms <= 5000:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "interval_ms 必须在 0-5000 之间")
+        vm = self.vm(vm_name)
+        provider = self.provider(vm_name)
+        async with self._lock(vm_name):
+            self._validate_observation(vm_name, observation_id)
+            errors: list[dict[str, Any]] = []
+            if stop_on_error:
+                try:
+                    await provider.console_input_batch(actions, interval_ms)
+                except Exception:
+                    self._invalidate_observation(vm_name)
+                    raise
+            else:
+                for index, action in enumerate(actions):
+                    try:
+                        await provider.console_input(action)
+                    except VMError as exc:
+                        errors.append(
+                            {
+                                "index": index,
+                                "action": action.type,
+                                "error": exc.to_dict()["error"],
+                            }
+                        )
+                    if index < len(actions) - 1 and interval_ms:
+                        await asyncio.sleep(interval_ms / 1000)
+            self._invalidate_observation(vm_name)
+            observation = await self._capture_locked(vm, provider, fmt, max_width)
+            if errors:
+                observation.extra["action_errors"] = errors
+            return observation
+
+    async def console_paste(
+        self,
+        vm_name: str,
+        observation_id: str,
+        text: str,
+        submit: bool = False,
+        mode: str = "auto",
+        fmt: str = "png",
+        max_width: int | None = None,
+    ) -> Observation:
+        if not text:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "粘贴文本不能为空")
+        if mode not in {"auto", "keys", "clipboard"}:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "mode 必须是 auto/keys/clipboard")
+        vm = self.vm(vm_name)
+        provider = self.provider(vm_name)
+        async with self._lock(vm_name):
+            self._validate_observation(vm_name, observation_id)
+            await provider.console_paste(text, submit=submit)
+            self._invalidate_observation(vm_name)
+            return await self._capture_locked(vm, provider, fmt, max_width)
+
+    async def console_type_saved(
+        self,
+        vm_name: str,
+        observation_id: str,
+        field: str,
+        submit: bool = False,
+        fmt: str = "png",
+        max_width: int | None = None,
+    ) -> Observation:
+        if field not in {"username", "password"}:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "field 必须是 username 或 password")
+        vm = self.vm(vm_name)
+        if field == "username":
+            value = vm.guest_user
+            if not value:
+                raise VMError(ErrorCode.CREDENTIAL_NOT_FOUND, "没有保存 Guest 用户名")
+        else:
+            value = self.credentials.require_guest_password(vm)
+
+        provider = self.provider(vm_name)
+        async with self._lock(vm_name):
+            self._validate_observation(vm_name, observation_id)
+            await provider.console_paste(value, submit=submit)
+            self._invalidate_observation(vm_name)
+            return await self._capture_locked(vm, provider, fmt, max_width)
+
+    # ---------------------------------------------------------------- commands
+    async def guest_command(
+        self,
+        vm_name: str,
+        command: str,
+        shell: str = "auto",
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: int | None = None,
+        wait_sec: int = 10,
+    ) -> dict[str, Any]:
+        if not command.strip():
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "command 不能为空")
+        if shell not in {"auto", "cmd", "powershell", "bash", "sh"}:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "不支持的 shell")
+        timeout = timeout_sec or self.config.server.default_command_timeout
+        if not 1 <= timeout <= self.config.server.max_command_timeout:
+            raise VMError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"timeout_sec 必须在 1-{self.config.server.max_command_timeout} 之间",
+            )
+        if not 0 <= wait_sec <= 60:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "wait_sec 必须在 0-60 之间")
+
+        vm = self.vm(vm_name)
+        provider = self.provider(vm_name)
+        job_id = uuid.uuid4().hex
+        from ..models import CommandSpec
+
+        spec = CommandSpec(
+            command=command,
+            shell=shell,
+            cwd=cwd,
+            env=env or {},
+            timeout_sec=timeout,
+            os_type=vm.os,
+        )
+        handle = await provider.guest_exec_start(job_id, spec)
+        task = self.tasks.create(
+            TaskKind.COMMAND,
+            vm.name,
+            TaskState.RUNNING,
+            data={
+                "job_id": job_id,
+                "command": command,
+                "shell": shell,
+                "cwd": cwd,
+                "timeout_sec": timeout,
+                "handle": handle.to_dict(),
+                "stdout": "",
+                "stderr": "",
+                "exit_code": None,
+                "truncated": False,
+                "timed_out": False,
+                "started_at": utc_now().isoformat(),
+            },
+        )
+        self._start_command_worker(task.id, handle)
+        await self._wait_for_command(task.id, wait_sec)
+        return self.command_view(task.id)
+
+    async def command_read(self, job_id: str, wait_sec: int = 5) -> dict[str, Any]:
+        record = self.tasks.get(job_id)
+        if record.kind is not TaskKind.COMMAND:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "该编号不是命令任务")
+        if record.state in {TaskState.RUNNING, TaskState.PENDING}:
+            handle_data = record.data.get("handle")
+            if handle_data and job_id not in self._command_workers:
+                self._start_command_worker(job_id, GuestJobHandle.from_dict(handle_data))
+            await self._wait_for_command(job_id, wait_sec)
+        return self.command_view(job_id)
+
+    def command_view(self, job_id: str) -> dict[str, Any]:
+        record = self.tasks.get(job_id)
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "vm": record.vm,
+            "state": record.state.value,
+            "command": record.data.get("command"),
+            "stdout": record.data.get("stdout", ""),
+            "stderr": record.data.get("stderr", ""),
+            "exit_code": record.data.get("exit_code"),
+            "truncated": record.data.get("truncated", False),
+            "timed_out": record.data.get("timed_out", False),
+            "error": record.data.get("error"),
+            "started_at": record.data.get("started_at"),
+            "updated_at": record.updated_at,
+        }
+
+    def _start_command_worker(self, task_id: str, handle: GuestJobHandle) -> None:
+        existing = self._command_workers.get(task_id)
+        if existing and not existing.done():
+            return
+        task = self._track(self._command_worker(task_id, handle))
+        self._command_workers[task_id] = task
+
+    async def _command_worker(self, task_id: str, handle: GuestJobHandle) -> None:
+        try:
+            while True:
+                record = self.tasks.get(task_id)
+                if record.state not in {TaskState.PENDING, TaskState.RUNNING}:
+                    return
+                provider = self.provider(handle.vm)
+                result = await provider.guest_exec_poll(handle)
+                if result.state is TaskState.RUNNING:
+                    await asyncio.sleep(0.8)
+                    continue
+                self.tasks.update(task_id, state=result.state, data=result.to_dict())
+                return
+        except asyncio.CancelledError:
+            raise
+        except VMError as exc:
+            self.tasks.update(
+                task_id,
+                state=TaskState.FAILED,
+                data={"error": exc.to_dict()["error"]},
+            )
+        except Exception as exc:  # pragma: no cover - 本机环境相关
+            logger.exception("命令任务 %s 失败", task_id)
+            self.tasks.update(
+                task_id,
+                state=TaskState.FAILED,
+                data={
+                    "error": {
+                        "code": ErrorCode.INTERNAL_ERROR.value,
+                        "message": str(exc),
+                    }
+                },
+            )
+        finally:
+            self._command_workers.pop(task_id, None)
+
+    async def _wait_for_command(self, job_id: str, wait_sec: int) -> None:
+        deadline = time.monotonic() + max(0, wait_sec)
+        while time.monotonic() < deadline:
+            record = self.tasks.get(job_id)
+            if record.state not in {TaskState.PENDING, TaskState.RUNNING}:
+                return
+            await asyncio.sleep(0.25)
+
+    # ----------------------------------------------------------------- actions
+    async def vm_action(
+        self,
+        vm_name: str,
+        action: str,
+        *,
+        snapshot_name: str | None = None,
+        description: str | None = None,
+        include_memory: bool = False,
+        force: bool = False,
+        confirm: bool = False,
+        start_mode: str = "gui",
+        delete_children: bool = False,
+    ) -> dict[str, Any]:
+        action = action.strip().lower()
+        if action not in _READ_ONLY_ACTIONS | _POWER_ACTIONS | _SNAPSHOT_ACTIONS:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, f"不支持的 vm_action: {action}")
+        vm = self.vm(vm_name)
+        provider = self.provider(vm_name)
+
+        if action == "status":
+            return {"ok": True, "status": (await provider.status()).to_dict()}
+        if action == "tools_status":
+            return {"ok": True, "tools_state": await provider.tools_status()}
+        if action == "ip":
+            return {"ok": True, "ip": await provider.guest_ip()}
+        if action == "snapshot_list":
+            snapshots = await provider.snapshot_list()
+            return {"ok": True, "snapshots": [item.to_dict() for item in snapshots]}
+
+        if action in _DESTRUCTIVE_ACTIONS and not confirm:
+            raise VMError(
+                ErrorCode.CONFIRMATION_REQUIRED,
+                f"{action} 是破坏性操作，需要 confirm=true",
+                remediation="确认目标虚拟机无误后，传入 confirm=true 再执行。",
+            )
+        if action in _SNAPSHOT_ACTIONS and not snapshot_name:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "快照操作需要 snapshot_name")
+        if not 1 <= len(start_mode) <= 16:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "start_mode 无效")
+
+        self._invalidate_observation(vm.name)
+        task = self.tasks.create(
+            TaskKind.OPERATION,
+            vm.name,
+            TaskState.RUNNING,
+            data={
+                "action": action,
+                "snapshot_name": snapshot_name,
+                "description": description,
+                "include_memory": include_memory,
+                "force": force,
+                "start_mode": start_mode,
+                "delete_children": delete_children,
+                "started_at": utc_now().isoformat(),
+            },
+        )
+        self._track(
+            self._operation_worker(
+                task.id,
+                vm.name,
+                action,
+                snapshot_name=snapshot_name,
+                description=description,
+                include_memory=include_memory,
+                force=force,
+                start_mode=start_mode,
+                delete_children=delete_children,
+            )
+        )
+        return {
+            "ok": True,
+            "operation_id": task.id,
+            "vm": vm.name,
+            "action": action,
+            "state": TaskState.RUNNING.value,
+            "message": "操作已开始；使用 vm_operation_read 查询结果。",
+        }
+
+    async def _operation_worker(
+        self,
+        task_id: str,
+        vm_name: str,
+        action: str,
+        *,
+        snapshot_name: str | None,
+        description: str | None,
+        include_memory: bool,
+        force: bool,
+        start_mode: str,
+        delete_children: bool,
+    ) -> None:
+        try:
+            provider = self.provider(vm_name)
+            async with self._lock(vm_name):
+                if action in _POWER_ACTIONS:
+                    result = await provider.power(
+                        action, start_mode=start_mode, force=force
+                    )
+                elif action == "snapshot_create":
+                    result = await provider.snapshot_create(
+                        snapshot_name or "", description, include_memory
+                    )
+                elif action == "snapshot_restore":
+                    result = await provider.snapshot_restore(snapshot_name or "", force)
+                elif action == "snapshot_delete":
+                    result = await provider.snapshot_delete(
+                        snapshot_name or "", delete_children
+                    )
+                else:  # pragma: no cover - 已在入口校验
+                    raise VMError(ErrorCode.INVALID_ARGUMENT, f"不支持的动作: {action}")
+            self.tasks.update(
+                task_id,
+                state=TaskState.SUCCEEDED,
+                data={"result": result, "finished_at": utc_now().isoformat()},
+            )
+        except asyncio.CancelledError:
+            raise
+        except VMError as exc:
+            self.tasks.update(
+                task_id,
+                state=TaskState.FAILED,
+                data={"error": exc.to_dict()["error"], "finished_at": utc_now().isoformat()},
+            )
+        except Exception as exc:  # pragma: no cover - 本机环境相关
+            logger.exception("操作任务 %s 失败", task_id)
+            self.tasks.update(
+                task_id,
+                state=TaskState.FAILED,
+                data={
+                    "error": {
+                        "code": ErrorCode.INTERNAL_ERROR.value,
+                        "message": str(exc),
+                    },
+                    "finished_at": utc_now().isoformat(),
+                },
+            )
+
+    def operation_read(self, operation_id: str) -> dict[str, Any]:
+        record = self.tasks.get(operation_id)
+        if record.kind is not TaskKind.OPERATION:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "该编号不是 VM 操作")
+        return {
+            "ok": True,
+            "operation_id": operation_id,
+            "vm": record.vm,
+            "action": record.data.get("action"),
+            "state": record.state.value,
+            "result": record.data.get("result"),
+            "error": record.data.get("error"),
+            "message": record.data.get("message"),
+            "started_at": record.data.get("started_at"),
+            "updated_at": record.updated_at,
+        }
+
+    # ---------------------------------------------------------------- console prep
+    async def prepare_console(self, vm_name: str) -> dict[str, Any]:
+        vm = self.vm(vm_name)
+        provider = self.provider(vm_name)
+        result = await provider.prepare_console()
+        return {"ok": True, "vm": vm.name, **result}
+
+    # ------------------------------------------------------------------- misc
+    def task_list(self, vm: str | None = None, limit: int = 50) -> list[TaskRecord]:
+        return self.tasks.list(vm=vm, limit=limit)
