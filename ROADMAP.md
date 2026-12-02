@@ -11,7 +11,7 @@
 
 | 模块 | 状态 |
 |---|---|
-| 12 个 MCP 工具 | 已完成 |
+| 13 个 MCP 工具 | 已完成 |
 | VMware Provider（vmrun + VNC） | 已完成 |
 | VirtualBox Provider（VBoxManage + COM） | 已完成 |
 | 观察编号 / 批量动作 / 粘贴 / 保存凭据输入 | 已完成 |
@@ -43,7 +43,8 @@
 
 已完成：
 
-- 12 个工具的 MCP Tool Annotations。
+- 13 个工具的 MCP Tool Annotations。
+- 截图/GUI 深度优化：crop、缩放、JPEG 质量、settle_ms、wait_for_stable、sha256/变化标记、console_wait_for_change；新增 mouse_down/up、wait、key hold_ms、type_text interval_ms 与坐标越界检查。
 - 审计日志 `audit.jsonl`，只记录安全元数据，不记录命令文本/密码。
 - Guest 命令运行中部分输出、VMware PID 追踪、`cancelled` 状态定义。
 - VNC 按 VM 独立锁与连接重试，不再全局串行化。
@@ -55,7 +56,6 @@
 - Windows/Linux Guest 的完整真机矩阵（VirtualBox 优先）。
 - VMware Guest 命令的真实执行验证。
 - MCP 结构化输出。
-- 画面稳定等待。
 - progress / cancellation（按计划在 v0.3 完成）。
 
 ---
@@ -113,7 +113,7 @@ flowchart LR
 
 ### v0.2 — 可信赖的主线
 
-**目标：把现有 12 个工具在 VMware 与 VirtualBox 上都做扎实，并让 Agent 更容易正确调用。**
+**目标：把现有工具在 VMware 与 VirtualBox 上都做扎实，并让 Agent 更容易正确调用。**
 
 范围：
 
@@ -145,7 +145,7 @@ flowchart LR
 验收：
 
 - 四类 Guest 的 live 矩阵全部通过，或明确记录不可用原因。
-- 12 个工具在 MCP Inspector 中显示注解与结构化输出。
+- 13 个工具在 MCP Inspector 中显示注解与结构化输出。
 - `doctor --deep` 能定位常见配置问题。
 - 默认 CI 全绿；单元测试覆盖新增状态与错误路径。
 - 现有工具名称、参数、错误码保持不变。
@@ -194,7 +194,7 @@ flowchart LR
 - 文件上传/下载在两种 Provider 的 Windows/Linux Guest 上通过。
 - 快照树与恢复并启动通过。
 - Agent 不再需要手写轮询循环即可完成长任务。
-- 审计日志覆盖全部 12 个工具，且不出现凭据。
+- 审计日志覆盖全部 13 个工具，且不出现凭据。
 - `setup` 能在 5 个步骤内完成一台 VM 的配置。
 
 ---
@@ -465,7 +465,7 @@ flowchart TD
 
 ## 7. 接口与兼容策略
 
-1. **工具名保持稳定**：v0.2–v0.4 只新增工具与可选参数，不重命名现有 12 个工具。
+1. **工具名保持稳定**：v0.2–v0.4 只新增工具与可选参数，不重命名现有工具。
 2. **返回兼容**：结构化输出新增字段，同时保留文本 JSON；旧客户端仍可读取。
 3. **错误码稳定**：已有错误码不改语义；新增错误码写入文档。
 4. **配置 schema 版本**：新增 `[server].schema_version`，v1.0 提供迁移命令。
@@ -480,7 +480,7 @@ flowchart TD
 | 层级 | 内容 | 是否默认 CI |
 |---|---|---|
 | 单元测试 | 配置、模型、状态机、错误码、命令构造、脱敏 | 是 |
-| 契约测试 | 12 个工具的输入/输出 schema、注解、错误结构 | 是 |
+| 契约测试 | 13 个工具的输入/输出 schema、注解、错误结构 | 是 |
 | FakeProvider | 全部工具的正常/异常/超时路径 | 是 |
 | Live 测试 | VMware/VirtualBox/ESXi + Windows/Linux Guest | 否，手动/定时 |
 | 故障注入 | VNC 断开、Tools 停止、密码错误、进程不存在 | 是（mock） |

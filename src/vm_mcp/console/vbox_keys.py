@@ -217,6 +217,14 @@ def key_scancodes(key: str) -> list[str]:
     raise VMError(ErrorCode.INVALID_ARGUMENT, f"不支持的按键: {key}")
 
 
+def key_press_parts(key: str) -> tuple[list[str], list[str]]:
+    """Split scancodes into make and break parts for press-and-hold."""
+
+    codes = key_scancodes(key)
+    midpoint = len(codes) // 2
+    return codes[:midpoint], codes[midpoint:]
+
+
 def _char_scancodes(char: str) -> list[str]:
     if char.isalpha():
         code = MAKE[char.lower()]

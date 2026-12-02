@@ -14,7 +14,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import TextContent, ToolAnnotations
 
 from .errors import ErrorCode, VMError
-from .models import ConsoleAction
+from .models import ConsoleAction, ScreenshotCrop
 from .services.lab import LabService, Observation
 
 logger = logging.getLogger("vm_mcp.server")
@@ -27,6 +27,8 @@ mcp = FastMCP(
         "observation_id。命令流程：guest_command 返回 job_id，未完成时用 command_read 继续读取。"
         "电源和快照修改：vm_action 返回 operation_id，用 vm_operation_read 确认结果。"
         "破坏性操作需要 confirm=true。"
+        "截图准则：用户要求截图时，必须先问清楚截什么、什么时候截；拿到截图后必须实际读取"
+        "返回的图像并严格核对是否符合预期，再报告结果。不要只看元数据就宣称截图成功。"
     ),
 )
 
@@ -176,10 +178,28 @@ async def console_observe(
     vm: str,
     format: str = "png",
     max_width: int | None = None,
+    crop: ScreenshotCrop | None = None,
+    quality: int = 85,
+    settle_ms: int = 0,
+    wait_for_stable: bool = False,
+    stable_timeout_sec: int = 5,
 ) -> Any:
-    """获取虚拟机当前画面、分辨率与 observation_id。后续动作必须使用该编号。"""
+    """获取虚拟机当前画面、分辨率与 observation_id。后续动作必须使用该编号。
+
+    crop 可只截取局部区域；settle_ms 在截图前等待；wait_for_stable 会等待画面稳定。
+    返回的 sha256 与 changed_from_previous 可用于截图核对。
+    """
     result = await _execute(
-        lambda service: service.observe(vm, format, max_width),
+        lambda service: service.observe(
+            vm,
+            format,
+            max_width,
+            crop,
+            quality,
+            settle_ms,
+            wait_for_stable,
+            stable_timeout_sec,
+        ),
         tool="console_observe",
         vm=vm,
         extra={"format": format},
@@ -194,11 +214,21 @@ async def console_action(
     action: ConsoleAction,
     format: str = "png",
     max_width: int | None = None,
+    crop: ScreenshotCrop | None = None,
+    quality: int = 85,
+    settle_ms: int = 0,
 ) -> Any:
     """在最新观察上执行一次鼠标或键盘动作，返回动作后的画面与新 observation_id。"""
     result = await _execute(
         lambda service: service.console_action(
-            vm, observation_id, action, format, max_width
+            vm,
+            observation_id,
+            action,
+            format,
+            max_width,
+            crop,
+            quality,
+            settle_ms,
         ),
         tool="console_action",
         vm=vm,
@@ -216,6 +246,9 @@ async def console_batch(
     stop_on_error: bool = True,
     format: str = "png",
     max_width: int | None = None,
+    crop: ScreenshotCrop | None = None,
+    quality: int = 85,
+    settle_ms: int = 0,
 ) -> Any:
     """执行 1-50 个可预期的短动作，返回最终画面与新 observation_id。"""
     result = await _execute(
@@ -227,12 +260,48 @@ async def console_batch(
             stop_on_error,
             format,
             max_width,
+            crop,
+            quality,
+            settle_ms,
         ),
         tool="console_batch",
         vm=vm,
         extra={"action_count": len(actions), "format": format},
     )
     return _with_observation(result, {"action_count": len(actions)})
+
+
+@mcp.tool(annotations=_annotations("Wait for console change", read_only=True, idempotent=True))
+async def console_wait_for_change(
+    vm: str,
+    observation_id: str,
+    timeout_sec: int = 10,
+    poll_ms: int = 250,
+    format: str = "png",
+    max_width: int | None = None,
+    crop: ScreenshotCrop | None = None,
+    quality: int = 85,
+) -> Any:
+    """等待画面相对指定 observation 发生变化；返回新画面与 changed 标记。
+
+    如果超时仍无变化，返回 changed=false 和当前画面，便于 Agent 判断是否符合预期。
+    """
+    result = await _execute(
+        lambda service: service.console_wait_for_change(
+            vm,
+            observation_id,
+            timeout_sec,
+            poll_ms,
+            format,
+            max_width,
+            crop,
+            quality,
+        ),
+        tool="console_wait_for_change",
+        vm=vm,
+        extra={"format": format},
+    )
+    return _with_observation(result)
 
 
 @mcp.tool(annotations=_annotations("Console paste text"))
@@ -244,11 +313,23 @@ async def console_paste(
     mode: str = "auto",
     format: str = "png",
     max_width: int | None = None,
+    crop: ScreenshotCrop | None = None,
+    quality: int = 85,
+    settle_ms: int = 0,
 ) -> Any:
     """向已聚焦的输入框粘贴 Unicode/长文本；submit=true 时在末尾回车。"""
     result = await _execute(
         lambda service: service.console_paste(
-            vm, observation_id, text, submit, mode, format, max_width
+            vm,
+            observation_id,
+            text,
+            submit,
+            mode,
+            format,
+            max_width,
+            crop,
+            quality,
+            settle_ms,
         ),
         tool="console_paste",
         vm=vm,
@@ -267,11 +348,22 @@ async def console_type_saved(
     submit: bool = False,
     format: str = "png",
     max_width: int | None = None,
+    crop: ScreenshotCrop | None = None,
+    quality: int = 85,
+    settle_ms: int = 0,
 ) -> Any:
     """向已聚焦的登录框输入保存的用户名或密码；结果不会返回凭据文本。"""
     result = await _execute(
         lambda service: service.console_type_saved(
-            vm, observation_id, field, submit, format, max_width
+            vm,
+            observation_id,
+            field,
+            submit,
+            format,
+            max_width,
+            crop,
+            quality,
+            settle_ms,
         ),
         tool="console_type_saved",
         vm=vm,

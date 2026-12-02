@@ -7,7 +7,7 @@
 
 ## 0. 一句话理解
 
-`multi-vm-mcp` 是一个本地 stdio MCP Server。它把 VMware Workstation 与 VirtualBox 的操作包装成 12 个工具，核心是三条互相独立的链路：
+`multi-vm-mcp` 是一个本地 stdio MCP Server。它把 VMware Workstation 与 VirtualBox 的操作包装成 13 个工具，核心是三条互相独立的链路：
 
 ```text
 GUI 链路：console_observe → console_action / console_batch → 重新 observe
@@ -16,6 +16,40 @@ GUI 链路：console_observe → console_action / console_batch → 重新 obser
 ```
 
 不要混用三条链路的编号。`observation_id`、`job_id`、`operation_id` 各自独立，不能互相替代。
+
+---
+
+## 0.1 截图准则（必须遵守）
+
+只要用户提到“截图 / 截个图 / 看一下画面 / 屏幕 / 界面”，必须执行以下两步：
+
+### 第一步：先问清楚，再调用工具
+
+在调用 `console_observe` 之前，确认：
+
+1. **哪台虚拟机**：VM 名称必须来自 `lab_status`。
+2. **截什么**：整屏、某个窗口、对话框，还是局部区域？需要 `crop` 吗？
+3. **什么时候截**：动作前、动作后、等待某个状态出现后，还是持续观察直到变化？
+4. **什么算符合预期**：用户希望画面里出现什么文字、窗口、按钮或状态？
+
+任何一项不清楚，都必须追问用户，**不能猜**。不要因为“先截一张看看”就跳过澄清。
+
+### 第二步：截图后必须读取并严格核对
+
+`console_observe` 返回图像和文本元数据。文本元数据不是截图内容本身。
+
+1. **实际读取返回的图像**，描述看到了什么。
+2. 与用户预期逐项对照：窗口是否正确、文字是否出现、按钮是否可用、是否停在预期页面。
+3. 不符合预期时，明确说明差异，重新 `console_observe`、等待画面变化，或调整 VM 状态。
+4. **严禁只凭 `width`、`height`、`observation_id`、`sha256` 就宣称截图成功**。这些字段只能证明“截到了一张图”，不能证明“截对了内容”。
+
+辅助手段：
+
+- `console_observe(wait_for_stable=true)`：等待画面稳定后再截图。
+- `settle_ms`：动作后等待一段时间再截图，避免截到过渡帧。
+- `crop`：只截取窗口或局部区域，减少无关信息。
+- `console_wait_for_change`：等待 UI 相对上一张截图发生变化。
+- 对比 `changed_from_previous`、`sha256`、`width/height`、`source_width/source_height`，判断画面是否变化、是否被裁剪/缩放。
 
 ---
 
@@ -47,11 +81,12 @@ GUI 链路：console_observe → console_action / console_batch → 重新 obser
 
 | 工具 | 参数 | 返回 |
 |---|---|---|
-| `console_observe` | `vm`、`format?`（png/jpeg）、`max_width?` | 图像 + 文本元数据（含 `observation_id`、宽高） |
-| `console_action` | `vm`、`observation_id`、`action`、`format?`、`max_width?` | 新图像 + 新 `observation_id` + 动作回显 |
-| `console_batch` | `vm`、`observation_id`、`actions`（1–50）、`interval_ms?`、`stop_on_error?` | 最终图像 + 新 `observation_id` |
-| `console_paste` | `vm`、`observation_id`、`text`、`submit?`、`mode?` | 新图像 + 新 `observation_id` |
-| `console_type_saved` | `vm`、`observation_id`、`field`（username/password）、`submit?` | 新图像；**不返回凭据文本** |
+| `console_observe` | `vm`、`format?`、`max_width?`、`crop?`、`quality?`、`settle_ms?`、`wait_for_stable?`、`stable_timeout_sec?` | 图像 + 元数据（`observation_id`、宽高、`sha256`、`changed_from_previous`、裁剪/缩放信息） |
+| `console_action` | `vm`、`observation_id`、`action`、`format?`、`max_width?`、`crop?`、`quality?`、`settle_ms?` | 新图像 + 新 `observation_id` + 动作回显 |
+| `console_batch` | `vm`、`observation_id`、`actions`（1–50）、`interval_ms?`、`stop_on_error?`、`crop?`、`quality?`、`settle_ms?` | 最终图像 + 新 `observation_id` |
+| `console_wait_for_change` | `vm`、`observation_id`、`timeout_sec?`、`poll_ms?`、`crop?`、`quality?` | 新图像 + `changed` 标记；超时返回 `changed=false` |
+| `console_paste` | `vm`、`observation_id`、`text`、`submit?`、`mode?`、`settle_ms?` | 新图像 + 新 `observation_id` |
+| `console_type_saved` | `vm`、`observation_id`、`field`（username/password）、`submit?`、`settle_ms?` | 新图像；**不返回凭据文本** |
 
 ### 2.3 Guest 命令
 
@@ -241,6 +276,9 @@ vm_operation_read(operation_id) → running / succeeded / failed / unknown
   "key": null,
   "keys": null,
   "text": null,
+  "button": null,
+  "hold_ms": 50,
+  "interval_ms": 0,
   "duration_ms": 300
 }
 ```
@@ -252,12 +290,17 @@ vm_operation_read(operation_id) → running / succeeded / failed / unknown
 | `double_click` | `x`、`y` | 左键双击 |
 | `right_click` | `x`、`y` | 右键单击 |
 | `middle_click` | `x`、`y` | 中键单击 |
+| `mouse_down` | `x`、`y` | 按下鼠标键，`button` 可选 left/right/middle |
+| `mouse_up` | `x`、`y` | 释放鼠标键 |
 | `drag` | `x`、`y`、`to_x`、`to_y` | 按下左键拖拽；`duration_ms` 控制时长 |
 | `scroll_up` | `x`、`y`、`amount?` | 向上滚动，`amount` 为滚轮格数 |
 | `scroll_down` | `x`、`y`、`amount?` | 向下滚动 |
-| `key` | `key` | 单键，如 `enter`、`esc`、`tab`、`f5` |
+| `key` | `key` | 单键；`hold_ms` 控制按住时长 |
 | `hotkey` | `keys` | 组合键，如 `["ctrl","c"]`、`["ctrl","shift","esc"]` |
-| `type_text` | `text` | 键盘输入 ASCII 文本；Unicode 优先用 `console_paste` |
+| `type_text` | `text` | 键盘输入 ASCII 文本；`interval_ms` 控制字符间隔 |
+| `wait` | `duration_ms` | 在批量动作中等待，不产生输入 |
+
+坐标说明：坐标是**返回图像的像素**。如果 `console_observe` 使用了 `crop` 或 `max_width`，服务会自动把动作坐标映射回 Guest 原始像素；Agent 不需要自己换算，但必须使用最新返回画面的宽高。
 
 ---
 
@@ -275,14 +318,26 @@ MCP 返回两部分内容：
   "ok": true,
   "vm": "win11-lab",
   "observation_id": "8f3c...",
+  "previous_observation_id": "1a2b...",
+  "changed_from_previous": true,
+  "sha256": "9c1f...",
   "width": 1920,
   "height": 1080,
+  "source_width": 1181,
+  "source_height": 846,
+  "origin_x": 0,
+  "origin_y": 0,
+  "scale_x": 0.6151,
+  "scale_y": 0.7833,
   "format": "png",
+  "image_bytes": 245123,
   "captured_at": "2026-12-02T03:17:34+00:00"
 }
 ```
 
-`console_action` 的元数据还会包含 `action`；`console_batch` 包含 `action_count` 和可选的 `action_errors`。
+`console_action` 的元数据还会包含 `action`；`console_batch` 包含 `action_count` 和可选的 `action_errors`；`console_wait_for_change` 包含 `changed`、`baseline_observation_id`、`elapsed_ms`，超时还包含 `timeout=true`。
+
+> 这些元数据只用于判断“画面是否变化、是否裁剪/缩放”，不能替代对图像的阅读。截图内容必须由 Agent 实际查看并核对。
 
 ### 6.2 命令
 
@@ -357,6 +412,7 @@ MCP 返回两部分内容：
 | 错误码 | 含义 | Agent 应该做什么 |
 |---|---|---|
 | `STALE_OBSERVATION` | 观察编号过期/不属于该 VM | 重新 `console_observe`，不要重放旧动作 |
+| `INVALID_ARGUMENT` | 参数非法或坐标超出截图范围 | 重新观察，按返回画面的宽高计算坐标；必要时缩小 `crop` |
 | `CONSOLE_NOT_READY` | VNC 未启用、端口不可达或控制台未就绪 | 提醒用户关机后运行 `vm-mcp console prepare <vm>`，再启动；可用 `credential test --field vnc` 验证 |
 | `VM_NOT_RUNNING` | 虚拟机未运行 | `vm_action start`，轮询 operation_id |
 | `VM_MUST_BE_OFF` | 操作要求关机 | 先 `shutdown`；或用户同意后 `force=true` |
@@ -385,6 +441,7 @@ MCP 返回两部分内容：
 6. **快照恢复会丢当前状态**：执行前明确告知用户，并确认快照名称。
 7. **不要擅自改配置**：`vm_discover(register=true)` 会写配置文件，只在用户要求时使用。
 8. **不要绕过确认**：只有用户明确同意后才传 `confirm=true`。
+9. **截图必须问清并核对**：用户要求截图时先问清截什么、何时截；截图后必须读取图像并核对内容，不能只看元数据。
 
 ---
 
@@ -392,12 +449,14 @@ MCP 返回两部分内容：
 
 | 用户说 | 推荐调用顺序 |
 |---|---|
-| “看一下 win11 现在什么样” | `lab_status` → `console_observe` |
-| “在 win11 打开记事本，输入 hello” | `console_observe` → 点击开始菜单 → 输入 “notepad” → 回车 → `console_observe` → 点击编辑区 → `console_paste("hello")` |
+| “截一张 win11 当前画面” | **先问清楚截什么、什么时候截、什么算符合预期** → `lab_status` → `console_observe(wait_for_stable=true)` → **读取图像并核对** → 报告实际看到的内容 |
+| “点击确定后截图，确认对话框出现” | `console_observe` → 点击确定 → `console_wait_for_change` → **读取返回图像，确认对话框文字/按钮** → 不符合则继续观察或说明差异 |
+| “看一下 win11 现在什么样” | `lab_status` → `console_observe` → **读取图像并描述** |
+| “在 win11 打开记事本，输入 hello” | `console_observe` → 点击开始菜单 → 输入 “notepad” → 回车 → `console_observe` → **核对记事本已打开** → 点击编辑区 → `console_paste("hello")` → 再观察核对 |
 | “在 ubuntu 查磁盘空间” | `guest_command(command="df -h", shell="bash")` → `command_read` |
 | “改配置前先存个快照” | `vm_action(snapshot_create, snapshot_name="before-config")` → `vm_operation_read` |
 | “恢复到 before-config 然后启动” | `vm_action(snapshot_restore, snapshot_name="before-config", force=true, confirm=true)` → `vm_operation_read` → `vm_action(start)` → `vm_operation_read` → `console_observe` |
-| “用保存的账号登录 win11” | `console_observe` → 点击用户名框 → `console_type_saved(username)` → Tab → `console_type_saved(password, submit=true)` |
+| “用保存的账号登录 win11” | `console_observe` → 点击用户名框 → `console_type_saved(username)` → Tab → `console_type_saved(password, submit=true)` → 观察核对登录结果 |
 | “看一下 win11 的 IP” | `vm_action(action="ip")`；如果为空，检查 Tools 后重试 |
 | “把 win11 关机” | `vm_action(action="shutdown")` → `vm_operation_read`；用户要求强制时用 `power_off` + `confirm=true` |
 
@@ -406,8 +465,10 @@ MCP 返回两部分内容：
 ## 10. 常见陷阱
 
 1. **复用了旧 observation_id**：任何动作后都必须用返回的新编号。
-2. **用错坐标空间**：坐标必须基于当前截图；窗口缩放/分辨率变化后重新观察。
-3. **动作太快**：界面未加载完就点击，容易点空；用 `interval_ms` 或重新观察。
+2. **用错坐标空间**：坐标必须基于当前截图；窗口缩放/分辨率变化后重新观察。使用 `crop`/`max_width` 时，服务会自动映射坐标，但必须使用返回画面的宽高。
+3. **动作太快**：界面未加载完就点击，容易点空；用 `interval_ms`、`settle_ms` 或重新观察。
+4. **只看元数据就宣称截图成功**：`width`、`height`、`sha256` 不能证明截对了内容；必须读取图像并核对。
+5. **没有问清截图要求**：用户说“截图”时，先问清截什么、什么时候截、什么算符合预期。
 4. **黑屏/锁屏**：先观察；必要时发送按键唤醒，或让用户处理锁屏。
 5. **VMware VNC 未准备**：`console prepare` 需要虚拟机关机；准备后要启动/重启 VM。
 6. **VirtualBox 鼠标不动**：需要 Windows 宿主、pywin32、Guest Additions 鼠标集成；否则会返回能力错误。
@@ -425,11 +486,19 @@ You are controlling virtual machines through the multi-vm-mcp MCP server.
 
 Start every task with lab_status and use the exact VM name it returns.
 For GUI work:
-- Call console_observe before any mouse or keyboard action.
+- If the user asks for a screenshot, first ask what exactly to capture (full screen, window, dialog,
+  region) and when (before an action, after an action, or after a state appears), and what must be
+  visible for it to be correct. Do not guess.
+- After every screenshot, actually read the returned image and compare it with the user's expected
+  result. Never claim success based only on width, height, observation_id, or sha256.
+- Call console_observe before any mouse or keyboard action. Use wait_for_stable=true for a stable
+  screenshot, crop for a region, and settle_ms after an action.
 - Use the returned observation_id only for the next action; after any action, use the new
   observation_id returned by that action.
 - If you receive STALE_OBSERVATION, call console_observe again. Never replay a blind action.
-- Use screenshot pixel coordinates and the returned width/height.
+- Use screenshot pixel coordinates and the returned width/height. Cropped or scaled screenshots are
+  mapped back to guest coordinates automatically.
+- To verify a UI change, call console_wait_for_change and inspect the returned image.
 
 For command work:
 - Call guest_command and keep the returned job_id.

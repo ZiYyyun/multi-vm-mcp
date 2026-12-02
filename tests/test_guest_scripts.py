@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from vm_mcp.console.vbox_keys import key_combo_scancodes, key_scancodes
+from vm_mcp.console.vbox_keys import key_combo_scancodes, key_press_parts, key_scancodes
 from vm_mcp.models import CommandSpec
 from vm_mcp.providers.guest_scripts import build_wrapper
 from vm_mcp.providers.vmware import _read_vmx_value, _set_vmx_values
@@ -46,6 +46,8 @@ def test_vbox_scancodes():
     assert key_combo_scancodes(["ctrl", "c"]) == ["1d", "2e", "ae", "9d"]
     assert key_scancodes("A") == ["2a", "1e", "9e", "aa"]
     assert key_scancodes("enter") == ["1c", "9c"]
+    assert key_press_parts("a") == (["1e"], ["9e"])
+    assert key_press_parts("A") == (["2a", "1e"], ["9e", "aa"])
 
 
 def test_vmx_value_editing(tmp_path: Path):

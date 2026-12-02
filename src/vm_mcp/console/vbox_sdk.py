@@ -85,6 +85,16 @@ def _apply_mouse(console: Any, action: ConsoleAction) -> None:
         mouse.PutMouseEventAbsolute(action.x, action.y, 0, 0, 0)
         mouse.PutMouseEventAbsolute(action.x, action.y, 0, 0, button)
         mouse.PutMouseEventAbsolute(action.x, action.y, 0, 0, 0)
+    elif action.type in {"mouse_down", "mouse_up"}:
+        button = {
+            "left": _LEFT_BUTTON,
+            "right": _RIGHT_BUTTON,
+            "middle": _MIDDLE_BUTTON,
+        }.get(action.button or "left", _LEFT_BUTTON)
+        mouse.PutMouseEventAbsolute(action.x, action.y, 0, 0, 0)
+        mouse.PutMouseEventAbsolute(
+            action.x, action.y, 0, 0, button if action.type == "mouse_down" else 0
+        )
     elif action.type == "double_click":
         mouse.PutMouseEventAbsolute(action.x, action.y, 0, 0, 0)
         for _ in range(2):

@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 def utc_now() -> datetime:
@@ -43,6 +43,17 @@ class TaskKind(str, Enum):
     OPERATION = "operation"
 
 
+class ScreenshotCrop(BaseModel):
+    """Crop rectangle in screenshot pixel coordinates."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+
+
 class ConsoleAction(BaseModel):
     """A single mouse or keyboard action on a guest console."""
 
@@ -54,12 +65,15 @@ class ConsoleAction(BaseModel):
         "double_click",
         "right_click",
         "middle_click",
+        "mouse_down",
+        "mouse_up",
         "drag",
         "scroll_up",
         "scroll_down",
         "key",
         "hotkey",
         "type_text",
+        "wait",
     ]
     x: int | None = None
     y: int | None = None
@@ -69,6 +83,9 @@ class ConsoleAction(BaseModel):
     key: str | None = None
     keys: list[str] | None = None
     text: str | None = None
+    button: Literal["left", "right", "middle"] | None = None
+    hold_ms: int = 50
+    interval_ms: int = 0
     duration_ms: int = 300
 
     @model_validator(mode="after")
@@ -79,6 +96,8 @@ class ConsoleAction(BaseModel):
             "double_click",
             "right_click",
             "middle_click",
+            "mouse_down",
+            "mouse_up",
             "drag",
             "scroll_up",
             "scroll_down",
@@ -93,10 +112,16 @@ class ConsoleAction(BaseModel):
             raise ValueError("hotkey 动作需要非空的 keys 参数")
         if self.type == "type_text" and self.text is None:
             raise ValueError("type_text 动作需要 text 参数")
+        if self.type == "wait" and self.duration_ms <= 0:
+            raise ValueError("wait 动作需要大于 0 的 duration_ms")
         if self.amount < 1:
             raise ValueError("amount 必须大于 0")
         if not 0 <= self.duration_ms <= 10000:
             raise ValueError("duration_ms 必须在 0-10000 之间")
+        if not 0 <= self.hold_ms <= 5000:
+            raise ValueError("hold_ms 必须在 0-5000 之间")
+        if not 0 <= self.interval_ms <= 1000:
+            raise ValueError("interval_ms 必须在 0-1000 之间")
         return self
 
 
@@ -109,6 +134,10 @@ class Frame:
     height: int
     format: str = "png"
     captured_at: datetime = field(default_factory=utc_now)
+    source_width: int | None = None
+    source_height: int | None = None
+    origin_x: int = 0
+    origin_y: int = 0
 
 
 @dataclass

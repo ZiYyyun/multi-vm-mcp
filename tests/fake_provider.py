@@ -20,9 +20,9 @@ from vm_mcp.models import (
 from vm_mcp.providers.base import BaseProvider, DiscoveredVM, ProviderAvailability, ProviderContext
 
 
-def tiny_png() -> bytes:
+def tiny_png(color: tuple[int, int, int] = (20, 40, 60)) -> bytes:
     buffer = BytesIO()
-    PILImage.new("RGB", (100, 80), color=(20, 40, 60)).save(buffer, format="PNG")
+    PILImage.new("RGB", (100, 80), color=color).save(buffer, format="PNG")
     return buffer.getvalue()
 
 

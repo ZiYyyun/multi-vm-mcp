@@ -27,6 +27,7 @@ async def test_all_tools_registered(mcp_server):
         "console_observe",
         "console_action",
         "console_batch",
+        "console_wait_for_change",
         "console_paste",
         "console_type_saved",
         "guest_command",

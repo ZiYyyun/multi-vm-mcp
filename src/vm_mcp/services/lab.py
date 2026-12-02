@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import socket
 import threading
@@ -33,6 +34,7 @@ from ..models import (
     Frame,
     GuestJobHandle,
     ProviderKind,
+    ScreenshotCrop,
     TaskKind,
     TaskRecord,
     TaskState,
@@ -65,16 +67,31 @@ class Observation:
     frame: Frame
     created_at: float
     mode: str = "console"
+    sha256: str = ""
+    previous_id: str | None = None
+    changed: bool = True
     extra: dict[str, Any] = field(default_factory=dict)
 
     def meta(self) -> dict[str, Any]:
+        source_width = self.frame.source_width or self.frame.width
+        source_height = self.frame.source_height or self.frame.height
         payload = {
             "ok": True,
             "vm": self.vm,
             "observation_id": self.id,
+            "previous_observation_id": self.previous_id,
+            "changed_from_previous": self.changed,
+            "sha256": self.sha256,
             "width": self.frame.width,
             "height": self.frame.height,
+            "source_width": source_width,
+            "source_height": source_height,
+            "origin_x": self.frame.origin_x,
+            "origin_y": self.frame.origin_y,
+            "scale_x": round(source_width / self.frame.width, 4) if self.frame.width else 1.0,
+            "scale_y": round(source_height / self.frame.height, 4) if self.frame.height else 1.0,
             "format": self.frame.format,
+            "image_bytes": len(self.frame.data),
             "captured_at": self.frame.captured_at.isoformat(),
         }
         payload.update(self.extra)
@@ -177,15 +194,33 @@ class LabService:
     def _invalidate_observation(self, vm_name: str) -> None:
         self._observations.pop(vm_name.lower(), None)
 
-    def _set_observation(self, vm_name: str, frame: Frame, mode: str = "console") -> Observation:
+    def _set_observation(
+        self,
+        vm_name: str,
+        frame: Frame,
+        mode: str = "console",
+        *,
+        changed: bool | None = None,
+        baseline_id: str | None = None,
+    ) -> Observation:
+        key = vm_name.lower()
+        previous = self._observations.get(key)
+        sha256 = hashlib.sha256(frame.data).hexdigest()
         observation = Observation(
             id=uuid.uuid4().hex,
             vm=vm_name,
             frame=frame,
             created_at=time.time(),
             mode=mode,
+            sha256=sha256,
+            previous_id=previous.id if previous else None,
+            changed=(previous is None or previous.sha256 != sha256)
+            if changed is None
+            else changed,
         )
-        self._observations[vm_name.lower()] = observation
+        if baseline_id:
+            observation.extra["baseline_observation_id"] = baseline_id
+        self._observations[key] = observation
         return observation
 
     def _validate_observation(self, vm_name: str, observation_id: str) -> Observation:
@@ -199,19 +234,83 @@ class LabService:
         return current
 
     @staticmethod
-    def _encode_frame(frame: Frame, fmt: str, max_width: int | None) -> Frame:
+    def _validate_action_bounds(action: ConsoleAction, width: int, height: int) -> None:
+        points = []
+        if action.x is not None and action.y is not None:
+            points.append((action.x, action.y))
+        if action.to_x is not None and action.to_y is not None:
+            points.append((action.to_x, action.to_y))
+        for x, y in points:
+            if not (0 <= x < width and 0 <= y < height):
+                raise VMError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    f"坐标 ({x}, {y}) 超出截图范围 {width}x{height}",
+                    remediation="重新 console_observe，按当前画面尺寸计算坐标。",
+                )
+
+    @staticmethod
+    def _map_action_coordinates(action: ConsoleAction, frame: Frame) -> ConsoleAction:
+        """Map coordinates from a cropped/scaled screenshot back to guest pixels."""
+
+        if frame.source_width is None or frame.source_height is None:
+            return action
+        if (
+            frame.source_width == frame.width
+            and frame.source_height == frame.height
+            and frame.origin_x == 0
+            and frame.origin_y == 0
+        ):
+            return action
+
+        scale_x = frame.source_width / frame.width
+        scale_y = frame.source_height / frame.height
+        update: dict[str, int] = {}
+        if action.x is not None and action.y is not None:
+            update["x"] = round(frame.origin_x + action.x * scale_x)
+            update["y"] = round(frame.origin_y + action.y * scale_y)
+        if action.to_x is not None and action.to_y is not None:
+            update["to_x"] = round(frame.origin_x + action.to_x * scale_x)
+            update["to_y"] = round(frame.origin_y + action.to_y * scale_y)
+        return action.model_copy(update=update) if update else action
+
+    @staticmethod
+    def _encode_frame(
+        frame: Frame,
+        fmt: str,
+        max_width: int | None,
+        crop: ScreenshotCrop | None = None,
+        quality: int = 85,
+    ) -> Frame:
         fmt = (fmt or "png").lower()
         if fmt not in {"png", "jpeg", "jpg"}:
             raise VMError(ErrorCode.INVALID_ARGUMENT, f"不支持的截图格式: {fmt}")
         if max_width is not None and not 64 <= max_width <= 4096:
             raise VMError(ErrorCode.INVALID_ARGUMENT, "max_width 必须在 64-4096 之间")
-        needs_resize = max_width is not None and frame.width > max_width
-        if fmt == "png" and not needs_resize:
+        if not 1 <= quality <= 100:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "quality 必须在 1-100 之间")
+        if crop is not None and (
+            crop.x + crop.width > frame.width or crop.y + crop.height > frame.height
+        ):
+            raise VMError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"裁剪区域超出截图范围 {frame.width}x{frame.height}",
+            )
+
+        source_width = crop.width if crop else frame.width
+        source_height = crop.height if crop else frame.height
+        origin_x = crop.x if crop else 0
+        origin_y = crop.y if crop else 0
+        needs_resize = max_width is not None and source_width > max_width
+        if fmt == "png" and not needs_resize and crop is None:
             return frame
 
         with PILImage.open(BytesIO(frame.data)) as source:
             image = source.convert("RGB")
             try:
+                if crop is not None:
+                    image = image.crop(
+                        (crop.x, crop.y, crop.x + crop.width, crop.y + crop.height)
+                    )
                 if needs_resize:
                     ratio = max_width / image.width
                     image = image.resize((max_width, int(image.height * ratio)))
@@ -220,13 +319,22 @@ class LabService:
                     image.save(output, format="PNG")
                     actual_format = "png"
                 else:
-                    image.save(output, format="JPEG", quality=85)
+                    image.save(output, format="JPEG", quality=quality)
                     actual_format = "jpeg"
                 data = output.getvalue()
                 width, height = image.size
             finally:
                 image.close()
-        return Frame(data=data, width=width, height=height, format=actual_format)
+        return Frame(
+            data=data,
+            width=width,
+            height=height,
+            format=actual_format,
+            source_width=source_width,
+            source_height=source_height,
+            origin_x=origin_x,
+            origin_y=origin_y,
+        )
 
     async def _capture_locked(
         self,
@@ -234,9 +342,11 @@ class LabService:
         provider: BaseProvider,
         fmt: str,
         max_width: int | None,
+        crop: ScreenshotCrop | None = None,
+        quality: int = 85,
     ) -> Observation:
         frame = await provider.console_observe(display=vm.console.display)
-        frame = self._encode_frame(frame, fmt, max_width)
+        frame = self._encode_frame(frame, fmt, max_width, crop, quality)
         return self._set_observation(vm.name, frame)
 
     # ------------------------------------------------------------------ status
@@ -411,11 +521,43 @@ class LabService:
         vm_name: str,
         fmt: str = "png",
         max_width: int | None = None,
+        crop: ScreenshotCrop | None = None,
+        quality: int = 85,
+        settle_ms: int = 0,
+        wait_for_stable: bool = False,
+        stable_timeout_sec: int = 5,
     ) -> Observation:
+        if not 0 <= settle_ms <= 5000:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "settle_ms 必须在 0-5000 之间")
+        if not 1 <= stable_timeout_sec <= 30:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "stable_timeout_sec 必须在 1-30 之间")
         vm = self.vm(vm_name)
         provider = self.provider(vm_name)
         async with self._lock(vm_name):
-            return await self._capture_locked(vm, provider, fmt, max_width)
+            if settle_ms:
+                await asyncio.sleep(settle_ms / 1000)
+            if not wait_for_stable:
+                return await self._capture_locked(
+                    vm, provider, fmt, max_width, crop, quality
+                )
+
+            deadline = time.monotonic() + stable_timeout_sec
+            previous_data: bytes | None = None
+            observation: Observation | None = None
+            while True:
+                observation = await self._capture_locked(
+                    vm, provider, fmt, max_width, crop, quality
+                )
+                stable = previous_data == observation.frame.data
+                if stable:
+                    observation.extra["stable"] = True
+                    return observation
+                previous_data = observation.frame.data
+                if time.monotonic() >= deadline:
+                    observation.extra["stable"] = False
+                    observation.extra["stable_timeout"] = True
+                    return observation
+                await asyncio.sleep(0.15)
 
     async def console_action(
         self,
@@ -424,14 +566,28 @@ class LabService:
         action: ConsoleAction,
         fmt: str = "png",
         max_width: int | None = None,
+        crop: ScreenshotCrop | None = None,
+        quality: int = 85,
+        settle_ms: int = 0,
     ) -> Observation:
+        if not 0 <= settle_ms <= 5000:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "settle_ms 必须在 0-5000 之间")
         vm = self.vm(vm_name)
         provider = self.provider(vm_name)
         async with self._lock(vm_name):
-            self._validate_observation(vm_name, observation_id)
-            await provider.console_input(action)
+            observation = self._validate_observation(vm_name, observation_id)
+            self._validate_action_bounds(
+                action, observation.frame.width, observation.frame.height
+            )
+            await provider.console_input(
+                self._map_action_coordinates(action, observation.frame)
+            )
+            if settle_ms:
+                await asyncio.sleep(settle_ms / 1000)
             self._invalidate_observation(vm_name)
-            return await self._capture_locked(vm, provider, fmt, max_width)
+            return await self._capture_locked(
+                vm, provider, fmt, max_width, crop, quality
+            )
 
     async def console_batch(
         self,
@@ -442,26 +598,43 @@ class LabService:
         stop_on_error: bool = True,
         fmt: str = "png",
         max_width: int | None = None,
+        crop: ScreenshotCrop | None = None,
+        quality: int = 85,
+        settle_ms: int = 0,
     ) -> Observation:
         if not 1 <= len(actions) <= 50:
             raise VMError(ErrorCode.INVALID_ARGUMENT, "console_batch 一次需要 1-50 个动作")
         if not 0 <= interval_ms <= 5000:
             raise VMError(ErrorCode.INVALID_ARGUMENT, "interval_ms 必须在 0-5000 之间")
+        if not 0 <= settle_ms <= 5000:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "settle_ms 必须在 0-5000 之间")
         vm = self.vm(vm_name)
         provider = self.provider(vm_name)
         async with self._lock(vm_name):
-            self._validate_observation(vm_name, observation_id)
+            observation = self._validate_observation(vm_name, observation_id)
+            mapped_actions = [
+                self._map_action_coordinates(action, observation.frame)
+                for action in actions
+            ]
+            if stop_on_error:
+                for action in actions:
+                    self._validate_action_bounds(
+                        action, observation.frame.width, observation.frame.height
+                    )
             errors: list[dict[str, Any]] = []
             if stop_on_error:
                 try:
-                    await provider.console_input_batch(actions, interval_ms)
+                    await provider.console_input_batch(mapped_actions, interval_ms)
                 except Exception:
                     self._invalidate_observation(vm_name)
                     raise
             else:
                 for index, action in enumerate(actions):
                     try:
-                        await provider.console_input(action)
+                        self._validate_action_bounds(
+                            action, observation.frame.width, observation.frame.height
+                        )
+                        await provider.console_input(mapped_actions[index])
                     except VMError as exc:
                         errors.append(
                             {
@@ -472,10 +645,60 @@ class LabService:
                         )
                     if index < len(actions) - 1 and interval_ms:
                         await asyncio.sleep(interval_ms / 1000)
+            if settle_ms:
+                await asyncio.sleep(settle_ms / 1000)
             self._invalidate_observation(vm_name)
-            observation = await self._capture_locked(vm, provider, fmt, max_width)
+            result = await self._capture_locked(
+                vm, provider, fmt, max_width, crop, quality
+            )
             if errors:
-                observation.extra["action_errors"] = errors
+                result.extra["action_errors"] = errors
+            return result
+
+    async def console_wait_for_change(
+        self,
+        vm_name: str,
+        observation_id: str,
+        timeout_sec: int = 10,
+        poll_ms: int = 250,
+        fmt: str = "png",
+        max_width: int | None = None,
+        crop: ScreenshotCrop | None = None,
+        quality: int = 85,
+    ) -> Observation:
+        if not 1 <= timeout_sec <= 60:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "timeout_sec 必须在 1-60 之间")
+        if not 100 <= poll_ms <= 2000:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "poll_ms 必须在 100-2000 之间")
+        vm = self.vm(vm_name)
+        provider = self.provider(vm_name)
+        async with self._lock(vm_name):
+            baseline = self._validate_observation(vm_name, observation_id)
+            started = time.monotonic()
+            deadline = started + timeout_sec
+            observation: Observation | None = None
+            while time.monotonic() < deadline:
+                await asyncio.sleep(poll_ms / 1000)
+                observation = await self._capture_locked(
+                    vm, provider, fmt, max_width, crop, quality
+                )
+                if observation.sha256 != baseline.sha256:
+                    observation.changed = True
+                    observation.extra["baseline_observation_id"] = baseline.id
+                    observation.extra["elapsed_ms"] = round(
+                        (time.monotonic() - started) * 1000
+                    )
+                    return observation
+
+            observation = observation or await self._capture_locked(
+                vm, provider, fmt, max_width, crop, quality
+            )
+            observation.changed = False
+            observation.extra["baseline_observation_id"] = baseline.id
+            observation.extra["elapsed_ms"] = round(
+                (time.monotonic() - started) * 1000
+            )
+            observation.extra["timeout"] = True
             return observation
 
     async def console_paste(
@@ -487,18 +710,27 @@ class LabService:
         mode: str = "auto",
         fmt: str = "png",
         max_width: int | None = None,
+        crop: ScreenshotCrop | None = None,
+        quality: int = 85,
+        settle_ms: int = 0,
     ) -> Observation:
         if not text:
             raise VMError(ErrorCode.INVALID_ARGUMENT, "粘贴文本不能为空")
         if mode not in {"auto", "keys", "clipboard"}:
             raise VMError(ErrorCode.INVALID_ARGUMENT, "mode 必须是 auto/keys/clipboard")
+        if not 0 <= settle_ms <= 5000:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "settle_ms 必须在 0-5000 之间")
         vm = self.vm(vm_name)
         provider = self.provider(vm_name)
         async with self._lock(vm_name):
             self._validate_observation(vm_name, observation_id)
             await provider.console_paste(text, submit=submit)
+            if settle_ms:
+                await asyncio.sleep(settle_ms / 1000)
             self._invalidate_observation(vm_name)
-            return await self._capture_locked(vm, provider, fmt, max_width)
+            return await self._capture_locked(
+                vm, provider, fmt, max_width, crop, quality
+            )
 
     async def console_type_saved(
         self,
@@ -508,9 +740,14 @@ class LabService:
         submit: bool = False,
         fmt: str = "png",
         max_width: int | None = None,
+        crop: ScreenshotCrop | None = None,
+        quality: int = 85,
+        settle_ms: int = 0,
     ) -> Observation:
         if field not in {"username", "password"}:
             raise VMError(ErrorCode.INVALID_ARGUMENT, "field 必须是 username 或 password")
+        if not 0 <= settle_ms <= 5000:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "settle_ms 必须在 0-5000 之间")
         vm = self.vm(vm_name)
         if field == "username":
             value = vm.guest_user
@@ -523,8 +760,12 @@ class LabService:
         async with self._lock(vm_name):
             self._validate_observation(vm_name, observation_id)
             await provider.console_paste(value, submit=submit)
+            if settle_ms:
+                await asyncio.sleep(settle_ms / 1000)
             self._invalidate_observation(vm_name)
-            return await self._capture_locked(vm, provider, fmt, max_width)
+            return await self._capture_locked(
+                vm, provider, fmt, max_width, crop, quality
+            )
 
     # ---------------------------------------------------------------- commands
     async def guest_command(

@@ -9,7 +9,7 @@
 ![MCP](https://img.shields.io/badge/MCP-stdio-6E56CF)
 ![VMware](https://img.shields.io/badge/VMware-Workstation-607078)
 ![VirtualBox](https://img.shields.io/badge/VirtualBox-7.x-183A61)
-![Tests](https://img.shields.io/badge/tests-43%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-51%20passed-brightgreen)
 ![CI](https://github.com/ZiYyyun/multi-vm-mcp/actions/workflows/ci.yml/badge.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white)
 
@@ -42,8 +42,10 @@
 
 | 能力 | 说明 |
 |---|---|
-| 控制台画面 | 返回虚拟机当前 PNG/JPEG 画面、分辨率与 `observation_id` |
-| GUI 操作 | 鼠标移动、单击、双击、右键、拖拽、滚轮、按键、快捷键、文本输入 |
+| 控制台画面 | 返回虚拟机当前 PNG/JPEG 画面、分辨率、`sha256`、变化标记与 `observation_id` |
+| 画面优化 | 支持局部 `crop`、`max_width` 缩放、JPEG `quality`、截图前 `settle_ms`、`wait_for_stable` |
+| 画面变化等待 | `console_wait_for_change` 等待 UI 变化，超时返回 `changed=false` |
+| GUI 操作 | 鼠标移动、单击、双击、右键、中键、按下/释放、拖拽、滚轮、按键、按住、快捷键、文本输入、批量等待 |
 | 连续动作 | 一次最多 50 个短动作，返回最终画面 |
 | Unicode 粘贴 | 向已聚焦输入框粘贴中文或长文本；依赖 Guest Tools / 剪贴板工具 |
 | 登录框输入 | 使用已保存用户名或密码输入，不向 Agent 返回凭据文本 |
@@ -53,6 +55,17 @@
 | 状态查询 | 运行状态、VMware Tools / Guest Additions、Guest IP |
 | 多虚拟机 | 按名称选择目标，每台机器独立配置与凭据 |
 | 客户端接入 | 生成 Codex / Claude Code / Claude Desktop / Cursor 的 stdio 配置 |
+
+---
+
+## 截图准则（Agent 必须遵守）
+
+1. **先问清楚再截图**：用户要求截图时，必须确认截哪台 VM、截什么（整屏/窗口/对话框/局部区域）、什么时候截（动作前/动作后/等待某状态后），以及什么画面才算符合预期。不明确就追问，不能猜。
+2. **截图后必须读图核对**：拿到截图后实际查看图像内容，逐项对照用户预期；不符合就说明差异并重新观察或调整。不能只凭 `width`、`height`、`sha256`、`observation_id` 宣称成功。
+3. **使用验证手段**：`console_observe(wait_for_stable=true)`、`crop`、`settle_ms`、`console_wait_for_change`，以及 `changed_from_previous` / `sha256` 元数据。
+4. **坐标安全**：坐标使用返回图像的像素；`crop`/`max_width` 会由服务自动映射回 Guest 原始坐标，始终使用最新画面的宽高。
+
+Agent 完整规则见 [AI_GUIDE.md](AI_GUIDE.md)；Trae 项目技能见 [.trae/skills/multi-vm-mcp/SKILL.md](.trae/skills/multi-vm-mcp/SKILL.md)。
 
 ---
 
@@ -70,7 +83,7 @@ flowchart LR
     F --> I["VirtualBox 虚拟机"]
 ```
 
-- **MCP 层**：12 个工具，输入校验、结构化错误、图像内容返回。
+- **MCP 层**：13 个工具，输入校验、结构化错误、图像内容返回。
 - **服务层**：观察编号、每 VM 串行锁、后台任务、操作状态机。
 - **Provider 层**：统一接口，能力声明（截图、鼠标、Unicode 粘贴、Guest 命令等）。
 - **存储层**：SQLite 保存命令任务与操作记录；系统 keyring 保存凭据。
@@ -147,7 +160,7 @@ python -m pip install -e ".[dev]"
 .\.venv\Scripts\vm-mcp.exe install cursor --print
 ```
 
-重启客户端后，应该能看到 `multi-vm-mcp` 提供的 12 个工具。
+重启客户端后，应该能看到 `multi-vm-mcp` 提供的 13 个工具。
 
 ### 配置示例
 
@@ -188,15 +201,16 @@ credential = "ubuntu-lab"
 | 1 | `lab_status` | 配置、Provider 版本、运行状态、Tools、控制台能力 | 否 |
 | 2 | `vm_discover` | 发现 VMware/VirtualBox 虚拟机；可注册进配置 | 仅注册时写配置 |
 | 3 | `lab_reload` | 重新加载配置与凭据，重置控制台连接 | 否 |
-| 4 | `console_observe` | 获取画面、分辨率与新的 `observation_id` | 否 |
+| 4 | `console_observe` | 获取画面、分辨率、`sha256`、变化标记与 `observation_id`；支持 crop/缩放/稳定等待 | 否 |
 | 5 | `console_action` | 执行一次鼠标/键盘动作，返回新画面 | 是（Guest 输入） |
 | 6 | `console_batch` | 执行 1–50 个动作，返回最终画面 | 是（Guest 输入） |
-| 7 | `console_paste` | 向已聚焦输入框粘贴 Unicode/长文本 | 是（Guest 输入） |
-| 8 | `console_type_saved` | 输入已保存的用户名/密码，不返回凭据 | 是（Guest 输入） |
-| 9 | `guest_command` | 通过 Guest Tools 执行命令，返回 `job_id` | 是（Guest 命令） |
-| 10 | `command_read` | 读取同一命令任务的状态与输出 | 否 |
-| 11 | `vm_action` | 电源、快照、Tools、IP、运行状态 | 电源/快照会修改 VM |
-| 12 | `vm_operation_read` | 查询电源/快照操作的最终结果 | 否 |
+| 7 | `console_wait_for_change` | 等待画面相对指定观察发生变化，返回 `changed` 标记 | 否 |
+| 8 | `console_paste` | 向已聚焦输入框粘贴 Unicode/长文本 | 是（Guest 输入） |
+| 9 | `console_type_saved` | 输入已保存的用户名/密码，不返回凭据 | 是（Guest 输入） |
+| 10 | `guest_command` | 通过 Guest Tools 执行命令，返回 `job_id` | 是（Guest 命令） |
+| 11 | `command_read` | 读取同一命令任务的状态与输出 | 否 |
+| 12 | `vm_action` | 电源、快照、Tools、IP、运行状态 | 电源/快照会修改 VM |
+| 13 | `vm_operation_read` | 查询电源/快照操作的最终结果 | 否 |
 
 ### `vm_action` 的 action
 
@@ -232,7 +246,10 @@ sequenceDiagram
 1. 每次 GUI 动作必须使用**最新** `observation_id`。
 2. 任何动作、快照恢复、电源变化都会让旧编号失效。
 3. 出现未知结果时先重新 `console_observe`，不要盲目重放上一组动作。
-4. 界面加载较慢时，用 `console_batch` 的 `interval_ms` 或动作后重新观察。
+4. 界面加载较慢时，用 `console_batch` 的 `interval_ms`、`console_action` 的 `settle_ms`，或动作后重新观察。
+5. **截图后必须读取图像并核对**：元数据只能说明截到了一张图，不能说明截对了内容。
+6. 需要稳定画面时用 `console_observe(wait_for_stable=true)`；需要确认 UI 变化时用 `console_wait_for_change`。
+7. 坐标使用返回图像像素；`crop`/`max_width` 会由服务自动映射回 Guest 坐标，始终使用最新画面的宽高。
 
 ### 命令：job_id 生命周期
 
@@ -264,9 +281,9 @@ stateDiagram-v2
 
 ## 给 AI 的使用说明
 
-把 [AI_GUIDE.md](AI_GUIDE.md) 交给你的 Agent，它会知道：
+把 [AI_GUIDE.md](AI_GUIDE.md) 交给你的 Agent，或让它加载 Trae 项目技能 [.trae/skills/multi-vm-mcp/SKILL.md](.trae/skills/multi-vm-mcp/SKILL.md)。它会知道：
 
-- 12 个工具的参数、返回结构和调用顺序
+- 13 个工具的参数、返回结构和调用顺序
 - 观察编号、命令任务、VM 操作三套状态机
 - 常见错误码与恢复动作
 - 哪些操作必须先征得用户确认
@@ -308,7 +325,7 @@ use console_type_saved for saved usernames and passwords.
 - **VMware Workstation**：已在 Windows 宿主机的 CentOS 8 虚拟机上验证 VNC 截图、鼠标移动、批量动作、过期观察拒绝、快照列表。
 - **VirtualBox 7.2**：Provider、截图、键盘、Guest 控制、电源与快照代码路径已实现；真实鼠标/键盘和 Guest 命令仍需要在运行中的 VBox 虚拟机上做进一步实测。
 - **Guest 命令**：单元测试与命令构造测试通过；真机执行需要配置 Guest 用户名和密码。
-- **测试**：`pytest` 37 项通过，`ruff` 无告警。
+- **测试**：`pytest` 51 项通过，`ruff` 无告警。
 
 ---
 
@@ -346,7 +363,7 @@ GitHub Actions 会在 Windows 和 Linux 上自动运行 ruff、pytest 和轮子�
 
 ```text
 src/vm_mcp/
-  server.py              # 12 个 FastMCP 工具
+  server.py              # 13 个 FastMCP 工具
   cli.py                 # init / discover / vm / credential / console / doctor / install
   config.py              # TOML 配置与路径
   credentials.py         # 系统 keyring

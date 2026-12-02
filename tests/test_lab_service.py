@@ -2,8 +2,9 @@ import asyncio
 
 import pytest
 
+from tests.fake_provider import tiny_png
 from vm_mcp.errors import ErrorCode, VMError
-from vm_mcp.models import ConsoleAction, TaskState
+from vm_mcp.models import ConsoleAction, Frame, ScreenshotCrop, TaskState
 
 
 async def test_observe_action_and_stale_observation(lab_service):
@@ -102,6 +103,84 @@ async def test_frame_encoding(lab_service):
     observation = await lab_service.observe("test", fmt="jpeg", max_width=64)
     assert observation.frame.format == "jpeg"
     assert observation.frame.width == 64
+
+
+async def test_observation_hash_and_crop(lab_service):
+    first = await lab_service.observe("test")
+    assert first.sha256
+    assert first.changed is True
+
+    second = await lab_service.observe("test")
+    assert second.previous_id == first.id
+    assert second.changed is False
+
+    cropped = await lab_service.observe(
+        "test", crop=ScreenshotCrop(x=10, y=10, width=40, height=20)
+    )
+    assert cropped.frame.width == 40
+    assert cropped.frame.height == 20
+
+
+async def test_action_bounds_check(lab_service):
+    observation = await lab_service.observe("test")
+    with pytest.raises(VMError) as exc:
+        await lab_service.console_action(
+            "test", observation.id, ConsoleAction(type="click", x=200, y=10)
+        )
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+
+
+async def test_cropped_scaled_action_coordinates_are_mapped(lab_service):
+    observation = await lab_service.observe(
+        "test",
+        crop=ScreenshotCrop(x=10, y=10, width=80, height=60),
+        max_width=64,
+    )
+    assert observation.frame.width == 64
+    assert observation.frame.height == 48
+    await lab_service.console_action(
+        "test", observation.id, ConsoleAction(type="move", x=5, y=5)
+    )
+    provider = lab_service.provider("test")
+    assert provider.actions[-1].x == 16
+    assert provider.actions[-1].y == 16
+
+
+async def test_wait_for_stable_and_change(lab_service, monkeypatch):
+    stable = await lab_service.observe(
+        "test", wait_for_stable=True, stable_timeout_sec=2
+    )
+    assert stable.extra.get("stable") is True
+
+    provider = lab_service.provider("test")
+    calls = {"count": 0}
+
+    async def changing(display: int = 0) -> Frame:
+        calls["count"] += 1
+        return Frame(
+            data=tiny_png((calls["count"] % 2, 0, 0)),
+            width=100,
+            height=80,
+        )
+
+    monkeypatch.setattr(provider, "console_observe", changing)
+    baseline = await lab_service.observe("test")
+    changed = await lab_service.console_wait_for_change(
+        "test", baseline.id, timeout_sec=2, poll_ms=100
+    )
+    assert changed.changed is True
+    assert changed.extra["baseline_observation_id"] == baseline.id
+
+    async def constant(display: int = 0) -> Frame:
+        return Frame(data=tiny_png((7, 7, 7)), width=100, height=80)
+
+    monkeypatch.setattr(provider, "console_observe", constant)
+    baseline2 = await lab_service.observe("test")
+    unchanged = await lab_service.console_wait_for_change(
+        "test", baseline2.id, timeout_sec=1, poll_ms=100
+    )
+    assert unchanged.changed is False
+    assert unchanged.extra.get("timeout") is True
 
 
 async def test_reload_rebuilds_providers(lab_service):

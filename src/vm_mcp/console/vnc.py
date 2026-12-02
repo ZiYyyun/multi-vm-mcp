@@ -106,6 +106,10 @@ class VncConsole:
         return self._run(self._capture)
 
     # ------------------------------------------------------------------ input
+    @staticmethod
+    def _mouse_button(action: ConsoleAction) -> int:
+        return {"left": 1, "right": 3, "middle": 2}.get(action.button or "left", 1)
+
     def apply(self, client, action: ConsoleAction) -> None:
         if action.type == "move":
             client.mouseMove(action.x, action.y)
@@ -114,6 +118,13 @@ class VncConsole:
             button = {"click": 1, "right_click": 3, "middle_click": 2}[action.type]
             client.mousePress(button)
             client.mouseRelease(button)
+        elif action.type in {"mouse_down", "mouse_up"}:
+            client.mouseMove(action.x, action.y)
+            button = self._mouse_button(action)
+            if action.type == "mouse_down":
+                client.mouseDown(button)
+            else:
+                client.mouseUp(button)
         elif action.type == "double_click":
             client.mouseMove(action.x, action.y)
             for _ in range(2):
@@ -137,13 +148,21 @@ class VncConsole:
                 client.mousePress(button)
                 client.mouseRelease(button)
         elif action.type == "key":
-            client.keyPress(normalize_key(action.key or ""))
+            key = normalize_key(action.key or "")
+            if action.hold_ms > 0:
+                client.keyDown(key)
+                time.sleep(action.hold_ms / 1000)
+                client.keyUp(key)
+            else:
+                client.keyPress(key)
         elif action.type == "hotkey":
             keys = [normalize_key(key) for key in (action.keys or [])]
             keys = [key.lower() if len(key) == 1 and key.isalpha() else key for key in keys]
             client.keyPress("-".join(keys))
         elif action.type == "type_text":
-            self._type_ascii(client, action.text or "")
+            self._type_ascii(client, action.text or "", action.interval_ms)
+        elif action.type == "wait":
+            time.sleep(action.duration_ms / 1000)
         else:  # pragma: no cover - ConsoleAction 已做校验
             raise VMError(ErrorCode.INVALID_ARGUMENT, f"不支持的动作: {action.type}")
 
@@ -182,7 +201,7 @@ class VncConsole:
         self._run(callback)
 
     @staticmethod
-    def _type_ascii(client, text: str) -> None:
+    def _type_ascii(client, text: str, interval_ms: int = 0) -> None:
         for char in text:
             if char == "\n":
                 client.keyPress("enter")
@@ -198,6 +217,8 @@ class VncConsole:
                     "VNC 键盘注入只支持 ASCII 字符",
                     remediation="使用 console_paste 的剪贴板模式，或安装 Guest Tools。",
                 )
+            if interval_ms > 0:
+                time.sleep(interval_ms / 1000)
 
 
 def _is_ascii_text(text: str) -> bool:

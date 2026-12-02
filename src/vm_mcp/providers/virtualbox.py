@@ -19,7 +19,7 @@ from typing import Any
 from PIL import Image as PILImage
 
 from ..console import vbox_sdk
-from ..console.vbox_keys import key_combo_scancodes, key_scancodes
+from ..console.vbox_keys import key_combo_scancodes, key_press_parts, key_scancodes
 from ..errors import ErrorCode, VMError
 from ..models import (
     Capabilities,
@@ -80,6 +80,8 @@ _MOUSE_ACTIONS = {
     "double_click",
     "right_click",
     "middle_click",
+    "mouse_down",
+    "mouse_up",
     "drag",
     "scroll_up",
     "scroll_down",
@@ -671,11 +673,19 @@ class VirtualBoxProvider(BaseProvider):
         if action.type in _MOUSE_ACTIONS:
             await vbox_sdk.apply_mouse_actions(self._vm_id(), [action])
         elif action.type == "key":
-            await self._send_key(action.key or "")
+            if action.hold_ms > 0:
+                makes, breaks = key_press_parts(action.key or "")
+                await self._send_scancodes(makes)
+                await asyncio.sleep(action.hold_ms / 1000)
+                await self._send_scancodes(breaks)
+            else:
+                await self._send_key(action.key or "")
         elif action.type == "hotkey":
             await self._send_scancodes(key_combo_scancodes(action.keys or []))
         elif action.type == "type_text":
-            await self._type_text(action.text or "")
+            await self._type_text(action.text or "", action.interval_ms)
+        elif action.type == "wait":
+            await asyncio.sleep(action.duration_ms / 1000)
         else:  # pragma: no cover
             raise VMError(ErrorCode.INVALID_ARGUMENT, f"不支持的动作: {action.type}")
 
@@ -703,7 +713,7 @@ class VirtualBoxProvider(BaseProvider):
         if submit:
             await self._send_key("enter")
 
-    async def _type_text(self, text: str) -> None:
+    async def _type_text(self, text: str, interval_ms: int = 0) -> None:
         if not text:
             return
         # VirtualBox 7.x 支持 keyboardputstring，能处理 Unicode。
@@ -719,8 +729,12 @@ class VirtualBoxProvider(BaseProvider):
                         )
                     except VMError:
                         await self._type_text_scancodes(chunk)
+                    if interval_ms:
+                        await asyncio.sleep(interval_ms / 1000)
             if index < len(lines) - 1:
                 await self._send_key("enter")
+                if interval_ms:
+                    await asyncio.sleep(interval_ms / 1000)
 
     async def _type_text_scancodes(self, text: str) -> None:
         for char in text:

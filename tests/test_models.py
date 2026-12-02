@@ -35,3 +35,19 @@ def test_amount_and_duration_bounds():
         ConsoleAction(type="scroll_up", x=1, y=1, amount=0)
     with pytest.raises(ValidationError):
         ConsoleAction(type="move", x=1, y=1, duration_ms=-1)
+
+
+def test_wait_and_mouse_down_validation():
+    assert ConsoleAction(type="wait", duration_ms=10).type == "wait"
+    with pytest.raises(ValidationError):
+        ConsoleAction(type="wait", duration_ms=0)
+    with pytest.raises(ValidationError):
+        ConsoleAction(type="mouse_down")
+    assert ConsoleAction(type="mouse_down", x=1, y=2, button="right").button == "right"
+
+
+def test_hold_and_interval_bounds():
+    with pytest.raises(ValidationError):
+        ConsoleAction(type="key", key="a", hold_ms=6000)
+    with pytest.raises(ValidationError):
+        ConsoleAction(type="type_text", text="x", interval_ms=5000)
