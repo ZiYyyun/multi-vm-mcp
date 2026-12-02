@@ -488,7 +488,15 @@ class VirtualBoxProvider(BaseProvider):
                 timed_out=True,
             )
         if not finished:
-            return CommandResult(state=TaskState.RUNNING)
+            stdout, stderr = await self._copy_outputs(handle)
+            stdout, truncated = self._clip_output(stdout)
+            stderr, _ = self._clip_output(stderr)
+            return CommandResult(
+                state=TaskState.RUNNING,
+                stdout=stdout,
+                stderr=stderr,
+                truncated=truncated,
+            )
 
         exit_code = await self._read_exit(handle)
         stdout, stderr = await self._copy_outputs(handle)
@@ -629,6 +637,12 @@ class VirtualBoxProvider(BaseProvider):
 
     # ----------------------------------------------------------------- console
     async def console_observe(self, display: int = 0) -> Frame:
+        if await self._power_state() is not PowerState.RUNNING:
+            raise VMError(
+                ErrorCode.VM_NOT_RUNNING,
+                f"虚拟机 {self.vm.name} 当前未运行",
+                remediation="先执行 vm_action start 启动虚拟机。",
+            )
         with tempfile.TemporaryDirectory(prefix="vm-mcp-vbox-") as temp_dir:
             path = Path(temp_dir) / "screen.png"
             await self._run(

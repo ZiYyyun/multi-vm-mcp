@@ -17,8 +17,6 @@ from ..models import ConsoleAction, Frame
 logging.getLogger("vncdotool").setLevel(logging.WARNING)
 logging.getLogger("twisted").setLevel(logging.WARNING)
 
-_VNC_LOCK = threading.Lock()
-
 _KEY_ALIASES = {
     "escape": "esc",
     "backspace": "bsp",
@@ -49,25 +47,36 @@ class VncConsole:
         self.port = port
         self.password = password
         self.timeout = timeout
+        # 每个 VM 一个 VncConsole 实例，锁按实例隔离，避免不同 VM 互相阻塞。
+        self._lock = threading.Lock()
 
     def _connect(self):
         from vncdotool import api
 
-        try:
-            return api.connect(
-                f"{self.host}::{self.port}",
-                password=self.password,
-                timeout=self.timeout,
-            )
-        except Exception as exc:
-            raise VMError(
-                ErrorCode.CONSOLE_NOT_READY,
-                f"无法连接 VNC 控制台 {self.host}:{self.port}: {exc}",
-                remediation="确认虚拟机已开启 VNC 控制台且端口可达（vm-mcp console prepare）。",
-            ) from exc
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                return api.connect(
+                    f"{self.host}::{self.port}",
+                    password=self.password,
+                    timeout=self.timeout,
+                )
+            except Exception as exc:
+                last_error = exc
+                if attempt == 0:
+                    time.sleep(0.2)
+                    continue
+        raise VMError(
+            ErrorCode.CONSOLE_NOT_READY,
+            f"无法连接 VNC 控制台 {self.host}:{self.port}: {last_error}",
+            remediation=(
+                "确认虚拟机已开启 VNC 控制台且端口可达；"
+                "运行 vm-mcp console prepare <vm> 并检查 VNC 密码。"
+            ),
+        ) from last_error
 
     def _run(self, callback):
-        with _VNC_LOCK:
+        with self._lock:
             client = self._connect()
             try:
                 return callback(client)

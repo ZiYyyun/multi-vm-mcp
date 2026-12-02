@@ -117,9 +117,10 @@ command_read(job_id, wait_sec) → running / succeeded / failed / timed_out
 
 1. 命令未完成时，继续读同一个 `job_id`，不要重新执行。
 2. `succeeded` 表示退出码为 0；`failed` 表示退出码非 0。
-3. `timed_out` 表示超过 `timeout_sec`，Provider 已尽力终止 Guest 进程。
-4. MCP 重启后仍可用同一 `job_id` 继续读取。
-5. 输出过大时 `truncated=true`，需要更精确的输出时让命令自己写入 Guest 文件。
+3. `running` 状态下 `stdout`/`stderr` 可能包含部分输出；继续轮询即可。
+4. `timed_out` 表示超过 `timeout_sec`，Provider 已尽力终止 Guest 进程。
+5. MCP 重启后仍可用同一 `job_id` 继续读取。
+6. 输出过大时 `truncated=true`，需要更精确的输出时让命令自己写入 Guest 文件。
 
 ### 3.3 operation_id（电源/快照）
 
@@ -356,7 +357,7 @@ MCP 返回两部分内容：
 | 错误码 | 含义 | Agent 应该做什么 |
 |---|---|---|
 | `STALE_OBSERVATION` | 观察编号过期/不属于该 VM | 重新 `console_observe`，不要重放旧动作 |
-| `CONSOLE_NOT_READY` | VNC 未启用、端口不可达或控制台未就绪 | 提醒用户关机后运行 `vm-mcp console prepare <vm>`，再启动 |
+| `CONSOLE_NOT_READY` | VNC 未启用、端口不可达或控制台未就绪 | 提醒用户关机后运行 `vm-mcp console prepare <vm>`，再启动；可用 `credential test --field vnc` 验证 |
 | `VM_NOT_RUNNING` | 虚拟机未运行 | `vm_action start`，轮询 operation_id |
 | `VM_MUST_BE_OFF` | 操作要求关机 | 先 `shutdown`；或用户同意后 `force=true` |
 | `TOOLS_NOT_RUNNING` | Guest Tools/Additions 未运行 | 启动 VM，检查 VMware Tools / Guest Additions |
@@ -482,8 +483,10 @@ Agent 不能代替用户完成这些本地配置（除非用户明确要求并�
 vm-mcp init
 vm-mcp discover --register
 vm-mcp credential set <vm>
+vm-mcp credential test <vm> --field guest
+vm-mcp credential test <vm> --field vnc
 vm-mcp console prepare <vm>   # VMware，需先关机
-vm-mcp doctor
+vm-mcp doctor --deep
 vm-mcp install <client>
 ```
 

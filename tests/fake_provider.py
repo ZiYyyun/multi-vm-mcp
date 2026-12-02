@@ -99,7 +99,7 @@ class FakeProvider(BaseProvider):
         remaining = int(handle.data.get("polls", 0))
         if remaining > 0:
             handle.data["polls"] = remaining - 1
-            return CommandResult(state=TaskState.RUNNING)
+            return CommandResult(state=TaskState.RUNNING, stdout="partial\n")
         return CommandResult(state=TaskState.SUCCEEDED, stdout="hello\n", exit_code=0)
 
     async def console_observe(self, display: int = 0) -> Frame:

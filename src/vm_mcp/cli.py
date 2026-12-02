@@ -271,6 +271,59 @@ def credential_set(
         _fail(exc)
 
 
+@credential_app.command("test")
+def credential_test(
+    name: str = typer.Argument(..., help="虚拟机名称"),
+    field: str = typer.Option("guest", "--field", help="guest 或 vnc"),
+    config: ConfigOpt = None,
+) -> None:
+    """验证已保存的 Guest 凭据或 VNC 密码是否可用。"""
+    if field not in {"guest", "vnc"}:
+        typer.secho("--field 必须是 guest 或 vnc", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    try:
+        service = LabService(config)
+        try:
+            if field == "guest":
+                job = asyncio.run(
+                    service.guest_command(
+                        name,
+                        "echo vm-mcp-credential-test",
+                        timeout_sec=30,
+                        wait_sec=20,
+                    )
+                )
+                ok = (
+                    job.get("state") == "succeeded"
+                    and "vm-mcp-credential-test" in job.get("stdout", "")
+                )
+                payload = {
+                    "ok": ok,
+                    "vm": name,
+                    "field": field,
+                    "state": job.get("state"),
+                    "exit_code": job.get("exit_code"),
+                    "stdout": job.get("stdout", "")[:200],
+                    "stderr": job.get("stderr", "")[:200],
+                }
+            else:
+                observation = asyncio.run(service.observe(name))
+                payload = {
+                    "ok": True,
+                    "vm": name,
+                    "field": field,
+                    "width": observation.frame.width,
+                    "height": observation.frame.height,
+                }
+        finally:
+            asyncio.run(service.aclose())
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        if not payload["ok"]:
+            raise typer.Exit(1)
+    except VMError as exc:
+        _fail(exc)
+
+
 @credential_app.command("clear")
 def credential_clear(
     name: str = typer.Argument(..., help="虚拟机名称"),
@@ -314,6 +367,9 @@ def console_prepare(
 def doctor(
     config: ConfigOpt = None,
     json_output: bool = typer.Option(False, "--json"),
+    deep: bool = typer.Option(
+        False, "--deep", help="深度检查状态目录、keyring、VNC 端口和凭据"
+    ),
 ) -> None:
     """检查 Provider、配置、凭据库和虚拟机状态。"""
     result: dict[str, object] = {
@@ -322,9 +378,12 @@ def doctor(
     }
     try:
         service = LabService(config)
-        status = asyncio.run(service.lab_status())
-        result["status"] = status
-        asyncio.run(service.aclose())
+        try:
+            result["status"] = asyncio.run(service.lab_status())
+            if deep:
+                result["deep"] = asyncio.run(service.deep_diagnose())
+        finally:
+            asyncio.run(service.aclose())
     except Exception as exc:
         import traceback
 
@@ -347,6 +406,17 @@ def doctor(
                 typer.echo(
                     f"VM {vm['name']}: {runtime.get('state', 'unknown')} "
                     f"tools={runtime.get('tools_state')} ip={runtime.get('ip')}"
+                )
+        deep_result = result.get("deep")
+        if isinstance(deep_result, dict):
+            typer.echo(f"Keyring: {deep_result.get('keyring_backend')}")
+            typer.echo(f"Audit: {deep_result.get('audit_log')}")
+            for vm in deep_result.get("vms", []):
+                console = vm.get("console", {})
+                typer.echo(
+                    f"Deep {vm['name']}: guest_password={vm.get('guest_password_saved')} "
+                    f"vnc_password={vm.get('vnc_password_saved')} "
+                    f"console={console}"
                 )
         if "error" in result:
             typer.secho(f"错误: {result['error']}", fg=typer.colors.RED, err=True)

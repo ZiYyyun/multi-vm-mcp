@@ -34,6 +34,32 @@ async def test_all_tools_registered(mcp_server):
         "vm_action",
         "vm_operation_read",
     }
+    by_name = {tool.name: tool for tool in tools}
+    assert by_name["lab_status"].annotations.readOnlyHint is True
+    assert by_name["console_observe"].annotations.readOnlyHint is True
+    assert by_name["console_action"].annotations.readOnlyHint is False
+    assert by_name["vm_action"].annotations.destructiveHint is True
+    assert by_name["vm_operation_read"].annotations.idempotentHint is True
+
+
+async def test_audit_log_records_safe_metadata_only(mcp_server):
+    await mcp_server.mcp.call_tool("console_observe", {"vm": "test"})
+    service = mcp_server.get_service()
+    record = service.audit.tail()[-1]
+    assert record["tool"] == "console_observe"
+    assert record["vm"] == "test"
+    assert record["ok"] is True
+    assert record["duration_ms"] >= 0
+
+    await mcp_server.mcp.call_tool(
+        "guest_command",
+        {"vm": "test", "command": "echo secret-password", "wait_sec": 0},
+    )
+    records = service.audit.tail()
+    dumped = json.dumps(records, ensure_ascii=False)
+    assert "secret-password" not in dumped
+    assert records[-1]["tool"] == "guest_command"
+    assert records[-1]["command_length"] == len("echo secret-password")
 
 
 async def test_lab_status_and_console_flow(mcp_server):

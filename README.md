@@ -9,7 +9,8 @@
 ![MCP](https://img.shields.io/badge/MCP-stdio-6E56CF)
 ![VMware](https://img.shields.io/badge/VMware-Workstation-607078)
 ![VirtualBox](https://img.shields.io/badge/VirtualBox-7.x-183A61)
-![Tests](https://img.shields.io/badge/tests-37%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-43%20passed-brightgreen)
+![CI](https://github.com/ZiYyyun/multi-vm-mcp/actions/workflows/ci.yml/badge.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white)
 
 [![GitHub stars](https://img.shields.io/github/stars/ZiYyyun/multi-vm-mcp?style=social)](https://github.com/ZiYyyun/multi-vm-mcp/stargazers)
@@ -122,6 +123,13 @@ python -m pip install -e ".[dev]"
 
 # 6. 检查 Provider、配置、凭据和虚拟机状态
 .\.venv\Scripts\vm-mcp.exe doctor
+
+# 6.1 深度诊断：状态目录、keyring、VNC 端口、凭据
+.\.venv\Scripts\vm-mcp.exe doctor --deep
+
+# 6.2 验证已保存的 Guest 凭据或 VNC 密码
+.\.venv\Scripts\vm-mcp.exe credential test <虚拟机名> --field guest
+.\.venv\Scripts\vm-mcp.exe credential test <虚拟机名> --field vnc
 ```
 
 ### 接入 MCP 客户端
@@ -322,11 +330,17 @@ use console_type_saved for saved usernames and passwords.
 .\.venv\Scripts\python.exe -m pytest -q
 
 # 代码检查
-.\.venv\Scripts\ruff.exe check src tests
+.\.venv\Scripts\ruff.exe check src tests scripts
 
 # 本地启动 MCP Server（stdio）
 .\.venv\Scripts\vm-mcp.exe serve
+
+# 真机 live check（只读；可选执行一条命令）
+.\.venv\Scripts\python.exe scripts\live_check.py --config .\config.toml --vm <虚拟机名>
+.\.venv\Scripts\python.exe scripts\live_check.py --config .\config.toml --vm <虚拟机名> --command "df -h"
 ```
+
+GitHub Actions 会在 Windows 和 Linux 上自动运行 ruff、pytest 和轮子构建。Live 测试不会在默认 CI 中执行，需要手动提供虚拟机和凭据。
 
 项目结构：
 

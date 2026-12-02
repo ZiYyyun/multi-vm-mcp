@@ -6,11 +6,12 @@ import inspect
 import json
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP, Image
-from mcp.types import TextContent
+from mcp.types import TextContent, ToolAnnotations
 
 from .errors import ErrorCode, VMError
 from .models import ConsoleAction
@@ -53,17 +54,66 @@ def get_service() -> LabService:
         return _service
 
 
-async def _execute(factory) -> Any:
+def _annotations(
+    title: str,
+    *,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = False,
+) -> ToolAnnotations:
+    return ToolAnnotations(
+        title=title,
+        readOnlyHint=read_only,
+        destructiveHint=destructive,
+        idempotentHint=idempotent,
+        openWorldHint=False,
+    )
+
+
+async def _execute(
+    factory,
+    *,
+    tool: str,
+    vm: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> Any:
+    service: LabService | None = None
+    started = time.perf_counter()
     try:
         service = get_service()
         result = factory(service)
         if inspect.isawaitable(result):
             result = await result
+        service.audit.write(
+            tool,
+            vm=vm,
+            ok=True,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            extra=extra,
+        )
         return result
     except VMError as exc:
+        if service is not None:
+            service.audit.write(
+                tool,
+                vm=vm,
+                ok=False,
+                duration_ms=(time.perf_counter() - started) * 1000,
+                error_code=exc.code.value,
+                extra=extra,
+            )
         return exc.to_dict()
     except Exception as exc:  # pragma: no cover - 防御性兜底
         logger.exception("工具执行失败")
+        if service is not None:
+            service.audit.write(
+                tool,
+                vm=vm,
+                ok=False,
+                duration_ms=(time.perf_counter() - started) * 1000,
+                error_code=ErrorCode.INTERNAL_ERROR.value,
+                extra=extra,
+            )
         return {
             "ok": False,
             "error": {
@@ -92,13 +142,13 @@ def _with_observation(result: Any, extra: dict[str, Any] | None = None):
 # ---------------------------------------------------------------------------
 # status / discovery
 # ---------------------------------------------------------------------------
-@mcp.tool()
+@mcp.tool(annotations=_annotations("Lab status", read_only=True, idempotent=True))
 async def lab_status(vm: str | None = None) -> Any:
     """查看已配置虚拟机、Provider 安装状态、运行状态、Guest Tools 与控制台能力。"""
-    return await _execute(lambda service: service.lab_status(vm))
+    return await _execute(lambda service: service.lab_status(vm), tool="lab_status", vm=vm)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_annotations("Discover virtual machines", idempotent=True))
 async def vm_discover(
     providers: list[str] | None = None,
     register: bool = False,
@@ -106,20 +156,22 @@ async def vm_discover(
 ) -> Any:
     """发现 VMware / VirtualBox 虚拟机；register=true 时把发现的虚拟机追加到配置。"""
     return await _execute(
-        lambda service: service.discover(providers, register, search_paths)
+        lambda service: service.discover(providers, register, search_paths),
+        tool="vm_discover",
+        extra={"providers": providers, "register": register},
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_annotations("Reload configuration", idempotent=True))
 async def lab_reload() -> Any:
     """重新加载配置与凭据，关闭旧控制台连接；之后必须重新 console_observe。"""
-    return await _execute(lambda service: service.reload())
+    return await _execute(lambda service: service.reload(), tool="lab_reload")
 
 
 # ---------------------------------------------------------------------------
 # console
 # ---------------------------------------------------------------------------
-@mcp.tool()
+@mcp.tool(annotations=_annotations("Observe VM console", read_only=True, idempotent=True))
 async def console_observe(
     vm: str,
     format: str = "png",
@@ -127,12 +179,15 @@ async def console_observe(
 ) -> Any:
     """获取虚拟机当前画面、分辨率与 observation_id。后续动作必须使用该编号。"""
     result = await _execute(
-        lambda service: service.observe(vm, format, max_width)
+        lambda service: service.observe(vm, format, max_width),
+        tool="console_observe",
+        vm=vm,
+        extra={"format": format},
     )
     return _with_observation(result)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_annotations("Console action"))
 async def console_action(
     vm: str,
     observation_id: str,
@@ -144,12 +199,15 @@ async def console_action(
     result = await _execute(
         lambda service: service.console_action(
             vm, observation_id, action, format, max_width
-        )
+        ),
+        tool="console_action",
+        vm=vm,
+        extra={"action_type": action.type, "format": format},
     )
     return _with_observation(result, {"action": action.model_dump(exclude_none=True)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=_annotations("Console action batch"))
 async def console_batch(
     vm: str,
     observation_id: str,
@@ -169,12 +227,15 @@ async def console_batch(
             stop_on_error,
             format,
             max_width,
-        )
+        ),
+        tool="console_batch",
+        vm=vm,
+        extra={"action_count": len(actions), "format": format},
     )
     return _with_observation(result, {"action_count": len(actions)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=_annotations("Console paste text"))
 async def console_paste(
     vm: str,
     observation_id: str,
@@ -188,14 +249,17 @@ async def console_paste(
     result = await _execute(
         lambda service: service.console_paste(
             vm, observation_id, text, submit, mode, format, max_width
-        )
+        ),
+        tool="console_paste",
+        vm=vm,
+        extra={"text_length": len(text), "submitted": submit, "format": format},
     )
     return _with_observation(
         result, {"submitted": submit, "text_length": len(text)}
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_annotations("Console type saved credential"))
 async def console_type_saved(
     vm: str,
     observation_id: str,
@@ -208,7 +272,10 @@ async def console_type_saved(
     result = await _execute(
         lambda service: service.console_type_saved(
             vm, observation_id, field, submit, format, max_width
-        )
+        ),
+        tool="console_type_saved",
+        vm=vm,
+        extra={"field": field, "submitted": submit, "format": format},
     )
     return _with_observation(
         result, {"field": field, "submitted": submit, "credential_returned": False}
@@ -218,7 +285,7 @@ async def console_type_saved(
 # ---------------------------------------------------------------------------
 # guest commands
 # ---------------------------------------------------------------------------
-@mcp.tool()
+@mcp.tool(annotations=_annotations("Run guest command"))
 async def guest_command(
     vm: str,
     command: str,
@@ -232,20 +299,26 @@ async def guest_command(
     return await _execute(
         lambda service: service.guest_command(
             vm, command, shell, cwd, env, timeout_sec, wait_sec
-        )
+        ),
+        tool="guest_command",
+        vm=vm,
+        extra={"command_length": len(command), "shell": shell},
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_annotations("Read command job", read_only=True, idempotent=True))
 async def command_read(job_id: str, wait_sec: int = 5) -> Any:
     """读取同一个命令任务的状态、输出与退出码；MCP 重启后仍可继续读取。"""
-    return await _execute(lambda service: service.command_read(job_id, wait_sec))
+    return await _execute(
+        lambda service: service.command_read(job_id, wait_sec),
+        tool="command_read",
+    )
 
 
 # ---------------------------------------------------------------------------
 # power / snapshots
 # ---------------------------------------------------------------------------
-@mcp.tool()
+@mcp.tool(annotations=_annotations("VM power and snapshot action", destructive=True))
 async def vm_action(
     vm: str,
     action: str,
@@ -274,11 +347,17 @@ async def vm_action(
             confirm=confirm,
             start_mode=start_mode,
             delete_children=delete_children,
-        )
+        ),
+        tool="vm_action",
+        vm=vm,
+        extra={"action": action, "confirm": confirm, "snapshot_name": snapshot_name},
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_annotations("Read VM operation", read_only=True, idempotent=True))
 async def vm_operation_read(operation_id: str) -> Any:
     """查询电源或快照操作的最终状态；结果不明时先查虚拟机状态，不要直接重试。"""
-    return await _execute(lambda service: service.operation_read(operation_id))
+    return await _execute(
+        lambda service: service.operation_read(operation_id),
+        tool="vm_operation_read",
+    )

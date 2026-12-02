@@ -60,6 +60,11 @@ async def test_guest_command_job_roundtrip(lab_service):
     assert started["state"] == TaskState.RUNNING.value
     job_id = started["job_id"]
 
+    await asyncio.sleep(0.2)
+    partial = await lab_service.command_read(job_id, wait_sec=0)
+    assert partial["state"] == TaskState.RUNNING.value
+    assert "partial" in partial["stdout"]
+
     final = await lab_service.command_read(job_id, wait_sec=3)
     assert final["state"] == TaskState.SUCCEEDED.value
     assert "hello" in final["stdout"]

@@ -378,6 +378,7 @@ class VMwareProvider(BaseProvider):
             guest=True,
             timeout=60,
         )
+        pid = await self._find_guest_pid(job_id)
 
         deadline = time.time() + spec.timeout_sec
         return GuestJobHandle(
@@ -392,8 +393,28 @@ class VMwareProvider(BaseProvider):
                 "deadline": deadline,
                 "os_type": os_type,
                 "shell": spec.shell,
+                "pid": pid,
             },
         )
+
+    async def _find_guest_pid(self, marker: str) -> int | None:
+        try:
+            output = await self._run(
+                ["listProcessesInGuest", self._require_path()],
+                guest=True,
+                timeout=30,
+            )
+        except VMError:
+            return None
+        for line in output.stdout_text.splitlines():
+            if marker not in line:
+                continue
+            match = re.search(r"\bPID\s*[:=]?\s*(\d+)\b", line, re.IGNORECASE)
+            if not match:
+                match = re.match(r"\s*(\d{2,})\b", line)
+            if match:
+                return int(match.group(1))
+        return None
 
     async def guest_exec_poll(self, handle: GuestJobHandle) -> CommandResult:
         data = handle.data
@@ -411,7 +432,15 @@ class VMwareProvider(BaseProvider):
                     truncated=truncated,
                     timed_out=True,
                 )
-            return CommandResult(state=TaskState.RUNNING)
+            stdout, stderr = await self._read_guest_outputs(handle)
+            stdout, truncated = self._clip_output(stdout)
+            stderr, _ = self._clip_output(stderr)
+            return CommandResult(
+                state=TaskState.RUNNING,
+                stdout=stdout,
+                stderr=stderr,
+                truncated=truncated,
+            )
 
         exit_code = await self._read_guest_exit(handle)
         stdout, stderr = await self._read_guest_outputs(handle)
@@ -427,6 +456,18 @@ class VMwareProvider(BaseProvider):
         )
 
     async def guest_exec_kill(self, handle: GuestJobHandle) -> None:
+        pid = handle.data.get("pid")
+        if pid:
+            try:
+                await self._run(
+                    ["killProcessInGuest", self._require_path(), str(pid)],
+                    guest=True,
+                    timeout=30,
+                )
+                return
+            except VMError:
+                pass
+
         try:
             output = await self._run(
                 ["listProcessesInGuest", self._require_path()],
@@ -458,22 +499,29 @@ class VMwareProvider(BaseProvider):
     async def _read_guest_outputs(self, handle: GuestJobHandle) -> tuple[str, str]:
         host_dir = Path(handle.data["host_dir"])
         stdout_text = await self._copy_from_guest_text(
-            handle.data["stdout_path"], host_dir / "stdout.txt"
+            handle.data["stdout_path"], host_dir / "stdout.txt", best_effort=True
         )
         stderr_text = await self._copy_from_guest_text(
-            handle.data["stderr_path"], host_dir / "stderr.txt"
+            handle.data["stderr_path"], host_dir / "stderr.txt", best_effort=True
         )
         return stdout_text, stderr_text
 
-    async def _copy_from_guest_text(self, guest_path: str, host_path: Path) -> str:
+    async def _copy_from_guest_text(
+        self, guest_path: str, host_path: Path, *, best_effort: bool = False
+    ) -> str:
         host_path.parent.mkdir(parents=True, exist_ok=True)
-        if not await self._guest_file_exists(guest_path):
-            return ""
-        await self._run(
-            ["CopyFileFromGuestToHost", self._require_path(), guest_path, str(host_path)],
-            guest=True,
-            timeout=60,
-        )
+        try:
+            if not await self._guest_file_exists(guest_path):
+                return ""
+            await self._run(
+                ["CopyFileFromGuestToHost", self._require_path(), guest_path, str(host_path)],
+                guest=True,
+                timeout=60,
+            )
+        except VMError:
+            if best_effort:
+                return ""
+            raise
         if not host_path.exists():
             return ""
         return decode_output(host_path.read_bytes())
@@ -501,6 +549,12 @@ class VMwareProvider(BaseProvider):
 
     # ----------------------------------------------------------------- console
     async def console_observe(self, display: int = 0) -> Frame:
+        if await self._power_state() is not PowerState.RUNNING:
+            raise VMError(
+                ErrorCode.VM_NOT_RUNNING,
+                f"虚拟机 {self.vm.name} 当前未运行",
+                remediation="先执行 vm_action start 启动虚拟机。",
+            )
         vnc = self._vnc_console(required=False)
         if vnc is not None:
             try:

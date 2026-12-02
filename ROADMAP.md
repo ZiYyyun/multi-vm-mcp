@@ -39,6 +39,25 @@
 7. 没有 CI、没有 PyPI/可执行包分发、没有 CHANGELOG。
 8. ESXi/vCenter 只有接口预留。
 
+### 1.4 v0.2 当前进展
+
+已完成：
+
+- 12 个工具的 MCP Tool Annotations。
+- 审计日志 `audit.jsonl`，只记录安全元数据，不记录命令文本/密码。
+- Guest 命令运行中部分输出、VMware PID 追踪、`cancelled` 状态定义。
+- VNC 按 VM 独立锁与连接重试，不再全局串行化。
+- `doctor --deep` 与 `credential test`。
+- GitHub Actions CI（Windows/Linux + wheel 构建）与 `scripts/live_check.py`。
+
+待完成：
+
+- Windows/Linux Guest 的完整真机矩阵（VirtualBox 优先）。
+- VMware Guest 命令的真实执行验证。
+- MCP 结构化输出。
+- 画面稳定等待。
+- progress / cancellation（按计划在 v0.3 完成）。
+
 ---
 
 ## 2. 主线能力定义

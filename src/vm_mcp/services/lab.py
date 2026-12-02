@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 import threading
 import time
 import uuid
@@ -12,8 +13,10 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
+import keyring
 from PIL import Image as PILImage
 
+from ..audit import AuditLog
 from ..config import (
     AppConfig,
     VMConfig,
@@ -84,6 +87,7 @@ class LabService:
         self.config: AppConfig = load_config(self.config_path)
         self.state_dir = ensure_state_dir(self.config.server.resolved_state_dir())
         self.credentials = CredentialStore()
+        self.audit = AuditLog(self.state_dir)
         self.tasks = TaskStore(self.state_dir)
         self.tasks.mark_incomplete_operations_unknown()
         self.tasks.cleanup()
@@ -104,6 +108,7 @@ class LabService:
         if new_state_dir != self.state_dir:
             self.tasks.close()
             self.state_dir = new_state_dir
+            self.audit = AuditLog(self.state_dir)
             self.tasks = TaskStore(self.state_dir)
         self._locks.clear()
         self._observations.clear()
@@ -266,6 +271,71 @@ class LabService:
             "state_dir": str(self.state_dir),
             "providers": [item.to_dict() for item in provider_availability()],
             "vms": vms,
+        }
+
+    # --------------------------------------------------------------- diagnosis
+    async def deep_diagnose(self) -> dict[str, Any]:
+        try:
+            backend = keyring.get_keyring()
+            keyring_name = getattr(backend, "name", backend.__class__.__name__)
+        except Exception as exc:  # pragma: no cover - 依赖系统环境
+            keyring_name = f"unavailable: {exc}"
+
+        items: list[dict[str, Any]] = []
+        for vm in self.config.vms:
+            item: dict[str, Any] = {
+                "name": vm.name,
+                "provider": vm.provider.value,
+                "os": vm.os,
+            }
+            try:
+                provider = self.provider(vm.name)
+                item["capabilities"] = provider.capabilities().to_dict()
+            except VMError as exc:
+                item["error"] = exc.to_dict()["error"]
+                items.append(item)
+                continue
+
+            try:
+                status = await asyncio.wait_for(provider.status(), timeout=20)
+                item["runtime"] = status.to_dict()
+            except TimeoutError:
+                item["runtime"] = {"error": "状态查询超时"}
+            except VMError as exc:
+                item["runtime"] = {"error": exc.to_dict()["error"]}
+            except Exception as exc:  # pragma: no cover - 本机环境相关
+                item["runtime"] = {"error": str(exc)}
+
+            try:
+                item["guest_password_saved"] = bool(
+                    self.credentials.get_guest_password(vm)
+                )
+            except VMError as exc:
+                item["guest_password_saved"] = False
+                item["guest_password_error"] = exc.code.value
+            try:
+                item["vnc_password_saved"] = bool(self.credentials.get_vnc_password(vm))
+            except VMError as exc:
+                item["vnc_password_saved"] = False
+                item["vnc_password_error"] = exc.code.value
+
+            if vm.provider is ProviderKind.VMWARE and vm.path:
+                running = bool(item.get("runtime", {}).get("running"))
+                item["console"] = _diagnose_vmware_console(vm, running=running)
+            else:
+                item["console"] = {
+                    "transport": "screenshotpng+com",
+                    "note": "VirtualBox 控制台由 screenshotpng 与 COM 鼠标注入组成；截图本身没有额外开关。",
+                }
+            items.append(item)
+
+        return {
+            "ok": True,
+            "config_path": str(self.config_path),
+            "state_dir": str(self.state_dir),
+            "keyring_backend": keyring_name,
+            "audit_log": str(self.audit.path),
+            "vms": items,
         }
 
     # --------------------------------------------------------------- discovery
@@ -562,7 +632,12 @@ class LabService:
                 provider = self.provider(handle.vm)
                 result = await provider.guest_exec_poll(handle)
                 if result.state is TaskState.RUNNING:
-                    await asyncio.sleep(0.8)
+                    if (
+                        result.stdout != record.data.get("stdout", "")
+                        or result.stderr != record.data.get("stderr", "")
+                    ):
+                        self.tasks.update(task_id, data=result.to_dict())
+                    await asyncio.sleep(0.5)
                     continue
                 self.tasks.update(task_id, state=result.state, data=result.to_dict())
                 return
@@ -762,3 +837,44 @@ class LabService:
     # ------------------------------------------------------------------- misc
     def task_list(self, vm: str | None = None, limit: int = 50) -> list[TaskRecord]:
         return self.tasks.list(vm=vm, limit=limit)
+
+
+def _diagnose_vmware_console(vm: VMConfig, *, running: bool) -> dict[str, Any]:
+    from ..providers.vmware import _read_vmx_value
+
+    vmx = Path(vm.path or "")
+    enabled = (
+        _read_vmx_value(vmx, "RemoteDisplay.vnc.enabled", "").upper() == "TRUE"
+    )
+    raw_port = vm.console.vnc_port or _read_vmx_value(
+        vmx, "RemoteDisplay.vnc.port", ""
+    )
+    port: int | None = None
+    try:
+        port = int(raw_port) if raw_port else None
+    except ValueError:
+        port = None
+
+    reachable: bool | None = None
+    if enabled and port:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1.5):
+                reachable = True
+        except OSError:
+            reachable = False
+
+    if not enabled:
+        remediation = "关机后运行 vm-mcp console prepare <vm>，再启动虚拟机。"
+    elif not running:
+        remediation = "启动虚拟机后再检查 VNC 端口。"
+    elif reachable is False:
+        remediation = "检查 VNC 端口与本地防火墙，或重新运行 console prepare。"
+    else:
+        remediation = None
+    return {
+        "transport": "vnc",
+        "vnc_enabled": enabled,
+        "vnc_port": port,
+        "vnc_reachable": reachable,
+        "remediation": remediation,
+    }
