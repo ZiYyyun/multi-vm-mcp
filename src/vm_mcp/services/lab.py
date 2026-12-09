@@ -839,6 +839,20 @@ class LabService:
             await self._wait_for_command(job_id, wait_sec)
         return self.command_view(job_id)
 
+    async def command_wait(self, job_id: str, timeout_sec: int = 30) -> dict[str, Any]:
+        if not 1 <= timeout_sec <= 300:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "timeout_sec 必须在 1-300 之间")
+        record = self.tasks.get(job_id)
+        if record.kind is not TaskKind.COMMAND:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "该编号不是命令任务")
+        await self._wait_for_command(job_id, timeout_sec)
+        view = self.command_view(job_id)
+        view["wait_timed_out"] = view["state"] in {
+            TaskState.PENDING.value,
+            TaskState.RUNNING.value,
+        }
+        return view
+
     async def command_cancel(self, job_id: str) -> dict[str, Any]:
         record = self.tasks.get(job_id)
         if record.kind is not TaskKind.COMMAND:
@@ -1313,6 +1327,27 @@ class LabService:
                     "finished_at": utc_now().isoformat(),
                 },
             )
+
+    async def operation_wait(
+        self, operation_id: str, timeout_sec: int = 30
+    ) -> dict[str, Any]:
+        if not 1 <= timeout_sec <= 300:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "timeout_sec 必须在 1-300 之间")
+        record = self.tasks.get(operation_id)
+        if record.kind is not TaskKind.OPERATION:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "该编号不是 VM 操作")
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            record = self.tasks.get(operation_id)
+            if record.state not in {TaskState.PENDING, TaskState.RUNNING}:
+                break
+            await asyncio.sleep(0.25)
+        view = self.operation_read(operation_id)
+        view["wait_timed_out"] = view["state"] in {
+            TaskState.PENDING.value,
+            TaskState.RUNNING.value,
+        }
+        return view
 
     def operation_read(self, operation_id: str) -> dict[str, Any]:
         record = self.tasks.get(operation_id)

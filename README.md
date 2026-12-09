@@ -9,7 +9,7 @@
 ![MCP](https://img.shields.io/badge/MCP-stdio-6E56CF)
 ![VMware](https://img.shields.io/badge/VMware-Workstation-607078)
 ![VirtualBox](https://img.shields.io/badge/VirtualBox-7.x-183A61)
-![Tests](https://img.shields.io/badge/tests-57%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-60%20passed-brightgreen)
 ![CI](https://github.com/ZiYyyun/multi-vm-mcp/actions/workflows/ci.yml/badge.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white)
 
@@ -84,7 +84,7 @@ flowchart LR
     F --> I["VirtualBox 虚拟机"]
 ```
 
-- **MCP 层**：18 个工具，输入校验、结构化错误、图像内容返回。
+- **MCP 层**：20 个工具，输入校验、结构化错误、图像内容返回。
 - **服务层**：观察编号、每 VM 串行锁、后台任务、操作状态机。
 - **Provider 层**：统一接口，能力声明（截图、鼠标、Unicode 粘贴、Guest 命令等）。
 - **存储层**：SQLite 保存命令任务与操作记录；系统 keyring 保存凭据。
@@ -161,7 +161,7 @@ python -m pip install -e ".[dev]"
 .\.venv\Scripts\vm-mcp.exe install cursor --print
 ```
 
-重启客户端后，应该能看到 `multi-vm-mcp` 提供的 18 个工具。
+重启客户端后，应该能看到 `multi-vm-mcp` 提供的 20 个工具。
 
 ### 配置示例
 
@@ -215,10 +215,12 @@ credential = "ubuntu-lab"
 | 12 | `guest_list_dir` | 列出 Guest 目录内容 | 否 |
 | 13 | `guest_command` | 通过 Guest Tools 执行命令，返回 `job_id` | 是（Guest 命令） |
 | 14 | `command_read` | 读取同一命令任务的状态与输出 | 否 |
-| 15 | `command_cancel` | 终止运行中的命令任务，标记为 `cancelled` | 是（Guest 进程） |
-| 16 | `job_list` | 列出命令任务/VM 操作，可按 VM、状态、类型过滤 | 否 |
-| 17 | `vm_action` | 电源、快照、Tools、IP、运行状态 | 电源/快照会修改 VM |
-| 18 | `vm_operation_read` | 查询电源/快照操作的最终结果 | 否 |
+| 15 | `command_wait` | 等待命令结束或超时，返回 `wait_timed_out` | 否 |
+| 16 | `command_cancel` | 终止运行中的命令任务，标记为 `cancelled` | 是（Guest 进程） |
+| 17 | `job_list` | 列出命令任务/VM 操作，可按 VM、状态、类型过滤 | 否 |
+| 18 | `vm_action` | 电源、快照、Tools、IP、运行状态 | 电源/快照会修改 VM |
+| 19 | `vm_operation_read` | 查询电源/快照操作的最终结果 | 否 |
+| 20 | `vm_operation_wait` | 等待电源/快照操作结束或超时 | 否 |
 
 ### `vm_action` 的 action
 
@@ -271,7 +273,8 @@ stateDiagram-v2
     running --> cancelled: command_cancel
 ```
 
-长命令原则：**继续读同一个 `job_id`，不要重新执行命令**。MCP 重启后仍可用同一 `job_id` 读取。
+长命令原则：**继续读同一个 `job_id`，不要重新执行命令**。MCP 重启后仍可用同一 `job_id` 读取。  
+不想手写轮询时用 `command_wait`；需要停止时用 `command_cancel`。
 
 ### 电源/快照：operation_id 生命周期
 
@@ -284,7 +287,8 @@ stateDiagram-v2
     unknown --> [*]: 先查 lab_status / vm_action status
 ```
 
-结果不明时**不要直接重试**，先查询虚拟机当前状态。
+结果不明时**不要直接重试**，先查询虚拟机当前状态。  
+需要等待操作结束时用 `vm_operation_wait`，它不会重复执行破坏性动作。
 
 ---
 
@@ -292,7 +296,7 @@ stateDiagram-v2
 
 把 [AI_GUIDE.md](AI_GUIDE.md) 交给你的 Agent，或让它加载 Trae 项目技能 [.trae/skills/multi-vm-mcp/SKILL.md](.trae/skills/multi-vm-mcp/SKILL.md)。它会知道：
 
-- 18 个工具的参数、返回结构和调用顺序
+- 20 个工具的参数、返回结构和调用顺序
 - 观察编号、命令任务、VM 操作三套状态机
 - 常见错误码与恢复动作
 - 哪些操作必须先征得用户确认
@@ -335,7 +339,7 @@ use console_type_saved for saved usernames and passwords.
 - **VMware Workstation**：已在 Windows 宿主机的 CentOS 8 虚拟机上验证 VNC 截图、鼠标移动、批量动作、过期观察拒绝、快照列表。
 - **VirtualBox 7.2**：Provider、截图、键盘、Guest 控制、电源与快照代码路径已实现；真实鼠标/键盘和 Guest 命令仍需要在运行中的 VBox 虚拟机上做进一步实测。
 - **Guest 命令**：单元测试与命令构造测试通过；真机执行需要配置 Guest 用户名和密码。
-- **测试**：`pytest` 57 项通过，`ruff` 无告警。
+- **测试**：`pytest` 60 项通过，`ruff` 无告警。
 
 ---
 

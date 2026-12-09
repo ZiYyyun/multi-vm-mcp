@@ -32,6 +32,7 @@ async def test_all_tools_registered(mcp_server):
         "console_type_saved",
         "guest_command",
         "command_read",
+        "command_wait",
         "command_cancel",
         "job_list",
         "guest_upload",
@@ -39,6 +40,7 @@ async def test_all_tools_registered(mcp_server):
         "guest_list_dir",
         "vm_action",
         "vm_operation_read",
+        "vm_operation_wait",
     }
     by_name = {tool.name: tool for tool in tools}
     assert by_name["lab_status"].annotations.readOnlyHint is True
@@ -49,6 +51,8 @@ async def test_all_tools_registered(mcp_server):
     assert by_name["guest_upload"].annotations.readOnlyHint is False
     assert by_name["guest_list_dir"].annotations.readOnlyHint is True
     assert by_name["job_list"].annotations.readOnlyHint is True
+    assert by_name["command_wait"].annotations.readOnlyHint is True
+    assert by_name["vm_operation_wait"].annotations.readOnlyHint is True
 
 
 async def test_audit_log_records_safe_metadata_only(mcp_server):

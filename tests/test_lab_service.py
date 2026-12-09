@@ -111,6 +111,34 @@ async def test_job_list_filters(lab_service):
         lab_service.job_list(state="bogus")
 
 
+async def test_command_wait_returns_final_state(lab_service):
+    started = await lab_service.guest_command("test", "echo hi", wait_sec=0)
+    result = await lab_service.command_wait(started["job_id"], timeout_sec=5)
+    assert result["state"] == "succeeded"
+    assert result["wait_timed_out"] is False
+
+
+async def test_command_wait_times_out(lab_service):
+    provider = lab_service.provider("test")
+    provider.hang = True
+    started = await lab_service.guest_command("test", "sleep 30", wait_sec=0)
+
+    result = await lab_service.command_wait(started["job_id"], timeout_sec=1)
+    assert result["state"] == "running"
+    assert result["wait_timed_out"] is True
+    await lab_service.command_cancel(started["job_id"])
+
+
+async def test_operation_wait_returns_final_state(lab_service):
+    started = await lab_service.vm_action(
+        "test", "snapshot_create", snapshot_name="snap2"
+    )
+    result = await lab_service.operation_wait(started["operation_id"], timeout_sec=5)
+    assert result["state"] == "succeeded"
+    assert result["result"]["name"] == "snap2"
+    assert result["wait_timed_out"] is False
+
+
 async def test_guest_file_transfer(lab_service):
     root = lab_service.state_dir / "transfers"
     root.mkdir(parents=True, exist_ok=True)

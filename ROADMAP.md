@@ -18,7 +18,7 @@
 | Guest 命令异步任务与 SQLite 持久化 | 已完成 |
 | 电源 / 快照 / Tools / IP | 已完成 |
 | TOML 配置 + CLI + 系统 keyring | 已完成 |
-| 单元测试 | 57 项通过 |
+| 单元测试 | 60 项通过 |
 | README / AI_GUIDE / MIT License | 已完成 |
 
 ### 1.2 已验证范围
@@ -33,7 +33,7 @@
 1. 双 Provider 的真机覆盖不足，VirtualBox 是最大不确定性。
 2. Guest 操作已有命令与文件上传/下载/目录浏览，仍缺进程管理。
 3. 控制台每次动作新建 VNC 连接，全局 VNC 锁会串行化所有 VM。
-4. 没有等待辅助工具，Agent 需要自己轮询 operation/job。
+4. 等待辅助已补齐（command_wait / vm_operation_wait / console_wait_for_change），但仍没有 MCP progress notification。
 5. 工具返回是文本 JSON，没有 MCP 结构化输出、工具注解、进度通知。
 6. 没有审计日志、没有 `doctor --deep`、没有 `credential test`。
 7. 没有 CI、没有 PyPI/可执行包分发、没有 CHANGELOG。
@@ -43,7 +43,7 @@
 
 已完成：
 
-- 18 个工具的 MCP Tool Annotations。
+- 20 个工具的 MCP Tool Annotations。
 - 截图/GUI 深度优化：crop、缩放、JPEG 质量、settle_ms、wait_for_stable、sha256/变化标记、console_wait_for_change；新增 mouse_down/up、wait、key hold_ms、type_text interval_ms 与坐标越界检查。
 - 审计日志 `audit.jsonl`，只记录安全元数据，不记录命令文本/密码。
 - Guest 命令运行中部分输出、VMware PID 追踪、`cancelled` 状态定义。
@@ -52,6 +52,7 @@
 - GitHub Actions CI（Windows/Linux + wheel 构建）与 `scripts/live_check.py`。
 - Guest 文件传输提前落地：`guest_upload`、`guest_download`、`guest_list_dir`；本地路径限制在 `file_transfer_root`，Guest 路径必须绝对且拒绝 `..`，支持覆盖策略与大小上限。
 - Guest 任务控制提前落地：`command_cancel` 终止运行中任务并标记 `cancelled`；`job_list` 按 VM/状态/类型列出任务与操作。
+- 等待辅助提前落地：`command_wait`、`vm_operation_wait`，与已有 `console_wait_for_change` 组成统一的等待能力。
 
 待完成：
 
@@ -90,7 +91,7 @@
 | 文件传输 | upload/download/list 已完成（提前落地） | mkdir/delete 与传输进度 | P1 | v0.2 部分 / v0.3 剩余 |
 | 进程管理 | 仅内部 kill | list/kill 工具 | P1 | v0.3 |
 | 快照生命周期 | 基础 CRUD | 树、当前标记、恢复并启动、预检 | P1 | v0.3 |
-| 等待辅助 | 无 | `vm_operation_wait` / `command_wait` / `console_wait` | P1 | v0.3 |
+| 等待辅助 | command_wait / vm_operation_wait / console_wait_for_change 已完成 | MCP progress notification | P1 | v0.2 完成 / v0.3 进度 |
 | 进度/取消 | 无 | MCP progress + cancellation | P1 | v0.3 |
 | MCP 资源/提示词 | 无 | VM 列表、状态、任务、常用流程提示词 | P1 | v0.3 |
 | 审计日志 | 仅普通日志 | 工具调用审计 + 脱敏 | P1 | v0.3 |
@@ -147,7 +148,7 @@ flowchart LR
 验收：
 
 - 四类 Guest 的 live 矩阵全部通过，或明确记录不可用原因。
-- 18 个工具在 MCP Inspector 中显示注解与结构化输出。
+- 20 个工具在 MCP Inspector 中显示注解与结构化输出。
 - `doctor --deep` 能定位常见配置问题。
 - 默认 CI 全绿；单元测试覆盖新增状态与错误路径。
 - 现有工具名称、参数、错误码保持不变。
@@ -171,11 +172,11 @@ flowchart LR
    - `snapshot_restore_and_start` 或 `vm_action(snapshot_restore, start_after=true)`。
    - 恢复前预检：VM 状态、磁盘空间、快照是否存在。
    - VirtualBox `delete_children` 语义明确化。
-3. **等待辅助**
-   - `vm_operation_wait(operation_id, timeout_sec)`。
-   - `command_wait(job_id, timeout_sec)`。
-   - `console_wait_for_change(observation_id, timeout_sec)`：画面变化或稳定。
-   - 保留现有 `*_read`，新增 wait 不破坏旧流程。
+3. **等待辅助（v0.2 已提前完成）**
+   - `vm_operation_wait(operation_id, timeout_sec)` 已完成。
+   - `command_wait(job_id, timeout_sec)` 已完成。
+   - `console_wait_for_change(observation_id, timeout_sec)` 已完成。
+   - 保留现有 `*_read`，wait 为新增能力，不破坏旧流程。
 4. **MCP 体验**
    - 长操作发送 progress notification。
    - 支持 cancellation，并正确标记任务状态。
@@ -196,7 +197,7 @@ flowchart LR
 - 文件上传/下载在两种 Provider 的 Windows/Linux Guest 上通过。
 - 快照树与恢复并启动通过。
 - Agent 不再需要手写轮询循环即可完成长任务。
-- 审计日志覆盖全部 18 个工具，且不出现凭据。
+- 审计日志覆盖全部 20 个工具，且不出现凭据。
 - `setup` 能在 5 个步骤内完成一台 VM 的配置。
 
 ---
@@ -482,7 +483,7 @@ flowchart TD
 | 层级 | 内容 | 是否默认 CI |
 |---|---|---|
 | 单元测试 | 配置、模型、状态机、错误码、命令构造、脱敏 | 是 |
-| 契约测试 | 18 个工具的输入/输出 schema、注解、错误结构 | 是 |
+| 契约测试 | 20 个工具的输入/输出 schema、注解、错误结构 | 是 |
 | FakeProvider | 全部工具的正常/异常/超时路径 | 是 |
 | Live 测试 | VMware/VirtualBox/ESXi + Windows/Linux Guest | 否，手动/定时 |
 | 故障注入 | VNC 断开、Tools 停止、密码错误、进程不存在 | 是（mock） |

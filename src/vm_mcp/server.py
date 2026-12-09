@@ -25,8 +25,8 @@ mcp = FastMCP(
         "本服务用于操作本机 VMware Workstation/Player 与 Oracle VirtualBox 虚拟机。"
         "GUI 流程：console_observe → console_action/console_batch；每次动作必须使用最新的 "
         "observation_id。命令流程：guest_command 返回 job_id，未完成时用 command_read 继续读取；"
-        "需要停止时用 command_cancel，忘记编号时用 job_list。"
-        "电源和快照修改：vm_action 返回 operation_id，用 vm_operation_read 确认结果。"
+        "需要等待时用 command_wait，需要停止时用 command_cancel，忘记编号时用 job_list。"
+        "电源和快照修改：vm_action 返回 operation_id，用 vm_operation_read 或 vm_operation_wait 确认结果。"
         "破坏性操作需要 confirm=true。"
         "截图准则：用户要求截图时，必须先问清楚截什么、什么时候截；拿到截图后必须实际读取"
         "返回的图像并严格核对是否符合预期，再报告结果。不要只看元数据就宣称截图成功。"
@@ -408,6 +408,15 @@ async def command_read(job_id: str, wait_sec: int = 5) -> Any:
     )
 
 
+@mcp.tool(annotations=_annotations("Wait for command job", read_only=True, idempotent=True))
+async def command_wait(job_id: str, timeout_sec: int = 30) -> Any:
+    """等待命令任务结束或超时；返回最终状态，wait_timed_out 表示仍未结束。"""
+    return await _execute(
+        lambda service: service.command_wait(job_id, timeout_sec),
+        tool="command_wait",
+    )
+
+
 @mcp.tool(annotations=_annotations("Cancel command job"))
 async def command_cancel(job_id: str) -> Any:
     """终止正在运行的 Guest 命令任务并标记为 cancelled；已结束的任务原样返回。"""
@@ -490,6 +499,15 @@ async def guest_list_dir(vm: str, guest_path: str) -> Any:
 # ---------------------------------------------------------------------------
 # power / snapshots
 # ---------------------------------------------------------------------------
+@mcp.tool(annotations=_annotations("Wait for VM operation", read_only=True, idempotent=True))
+async def vm_operation_wait(operation_id: str, timeout_sec: int = 30) -> Any:
+    """等待电源/快照操作结束或超时；返回最终状态，wait_timed_out 表示仍未结束。"""
+    return await _execute(
+        lambda service: service.operation_wait(operation_id, timeout_sec),
+        tool="vm_operation_wait",
+    )
+
+
 @mcp.tool(annotations=_annotations("VM power and snapshot action", destructive=True))
 async def vm_action(
     vm: str,
