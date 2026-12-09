@@ -45,6 +45,13 @@ Use the `multi-vm-mcp` MCP tools for local VMware Workstation and VirtualBox vir
 - `power_off`, `snapshot_restore`, and `snapshot_delete` require explicit user approval and `confirm=true`.
 - Never reveal passwords. Use `console_type_saved` for saved credentials.
 
+## Files
+
+- `guest_upload` and `guest_download` move files between the host transfer root and the guest.
+- `guest_list_dir` lists a guest directory. If it returns `state=running`, poll `command_read`.
+- Local paths must stay under `server.file_transfer_root`; guest paths must be absolute and must not contain `..`.
+- Ask before transferring passwords, private keys, or other sensitive files. Use `overwrite=true` only when the user agrees.
+
 ## Recovery
 
 - `STALE_OBSERVATION`: call `console_observe` again.

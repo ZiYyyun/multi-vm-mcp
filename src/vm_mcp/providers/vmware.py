@@ -547,6 +547,63 @@ class VMwareProvider(BaseProvider):
         except VMError:
             pass
 
+    # ------------------------------------------------------------------- files
+    async def guest_os(self) -> str:
+        return self._detect_os()
+
+    async def guest_file_exists(self, guest_path: str) -> bool:
+        return await self._guest_file_exists(guest_path)
+
+    async def guest_upload(
+        self,
+        local_path: Path,
+        guest_path: str,
+        *,
+        overwrite: bool = False,
+        timeout_sec: int = 300,
+    ) -> dict[str, Any]:
+        self._guest_auth()
+        if not overwrite and await self._guest_file_exists(guest_path):
+            raise VMError(
+                ErrorCode.FILE_ALREADY_EXISTS,
+                f"Guest 文件已存在: {guest_path}",
+                remediation="传入 overwrite=true 覆盖，或换一个目标路径。",
+            )
+        await self._run(
+            ["CopyFileFromHostToGuest", self._require_path(), str(local_path), guest_path],
+            guest=True,
+            timeout=timeout_sec,
+        )
+        return {"bytes": local_path.stat().st_size}
+
+    async def guest_download(
+        self,
+        guest_path: str,
+        local_path: Path,
+        *,
+        overwrite: bool = False,
+        timeout_sec: int = 300,
+    ) -> dict[str, Any]:
+        self._guest_auth()
+        if not await self._guest_file_exists(guest_path):
+            raise VMError(
+                ErrorCode.FILE_NOT_FOUND,
+                f"Guest 文件不存在: {guest_path}",
+            )
+        if local_path.exists() and not overwrite:
+            raise VMError(
+                ErrorCode.FILE_ALREADY_EXISTS,
+                f"本地文件已存在: {local_path}",
+                remediation="传入 overwrite=true 覆盖。",
+            )
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        await self._run(
+            ["CopyFileFromGuestToHost", self._require_path(), guest_path, str(local_path)],
+            guest=True,
+            timeout=timeout_sec,
+        )
+        return {"bytes": local_path.stat().st_size if local_path.exists() else 0}
+
     # ----------------------------------------------------------------- console
     async def console_observe(self, display: int = 0) -> Frame:
         if await self._power_state() is not PowerState.RUNNING:

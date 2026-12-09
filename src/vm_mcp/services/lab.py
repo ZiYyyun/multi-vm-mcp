@@ -913,6 +913,189 @@ class LabService:
                 return
             await asyncio.sleep(0.25)
 
+    # ------------------------------------------------------------------- files
+    def _transfer_root(self) -> Path:
+        return ensure_state_dir(self.config.server.resolved_transfer_root())
+
+    def _resolve_local_path(self, local_path: str, *, must_exist: bool) -> Path:
+        root = self._transfer_root()
+        candidate = Path(local_path).expanduser()
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        candidate = candidate.resolve()
+        if candidate != root and root not in candidate.parents:
+            raise VMError(
+                ErrorCode.PATH_NOT_ALLOWED,
+                f"本地路径必须位于文件传输根目录下: {root}",
+                remediation=(
+                    "使用相对路径，或在配置 [server].file_transfer_root 中设置允许的根目录。"
+                ),
+            )
+        if must_exist and not candidate.is_file():
+            raise VMError(
+                ErrorCode.FILE_NOT_FOUND,
+                f"本地文件不存在: {candidate}",
+            )
+        return candidate
+
+    @staticmethod
+    def _validate_guest_path(guest_path: str) -> str:
+        value = guest_path.strip()
+        if not value:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "guest_path 不能为空")
+        if "\x00" in value or any(ord(char) < 32 for char in value):
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "guest_path 含非法控制字符")
+        normalized = value.replace("\\", "/")
+        if any(part == ".." for part in normalized.split("/")):
+            raise VMError(
+                ErrorCode.PATH_NOT_ALLOWED,
+                "guest_path 不允许包含 .. 路径穿越",
+            )
+        is_absolute = (
+            value.startswith("/")
+            or value.startswith("\\\\")
+            or (
+                len(value) >= 3
+                and value[0].isalpha()
+                and value[1] == ":"
+                and value[2] in {"\\", "/"}
+            )
+        )
+        if not is_absolute:
+            raise VMError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"guest_path 必须是绝对路径: {value}",
+            )
+        return value
+
+    async def guest_upload(
+        self,
+        vm_name: str,
+        local_path: str,
+        guest_path: str,
+        *,
+        overwrite: bool = False,
+        timeout_sec: int = 300,
+    ) -> dict[str, Any]:
+        if not 1 <= timeout_sec <= 3600:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "timeout_sec 必须在 1-3600 之间")
+        vm = self.vm(vm_name)
+        local = self._resolve_local_path(local_path, must_exist=True)
+        size = local.stat().st_size
+        if size > self.config.server.max_transfer_bytes:
+            raise VMError(
+                ErrorCode.FILE_TOO_LARGE,
+                f"文件超过上传限制: {size} > {self.config.server.max_transfer_bytes}",
+            )
+        guest = self._validate_guest_path(guest_path)
+        provider = self.provider(vm_name)
+        result = await provider.guest_upload(
+            local,
+            guest,
+            overwrite=overwrite,
+            timeout_sec=timeout_sec,
+        )
+        return {
+            "ok": True,
+            "vm": vm.name,
+            "local_path": str(local),
+            "guest_path": guest,
+            "bytes": result.get("bytes", size),
+        }
+
+    async def guest_download(
+        self,
+        vm_name: str,
+        guest_path: str,
+        local_path: str,
+        *,
+        overwrite: bool = False,
+        timeout_sec: int = 300,
+    ) -> dict[str, Any]:
+        if not 1 <= timeout_sec <= 3600:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "timeout_sec 必须在 1-3600 之间")
+        vm = self.vm(vm_name)
+        local = self._resolve_local_path(local_path, must_exist=False)
+        if local.exists() and not overwrite:
+            raise VMError(
+                ErrorCode.FILE_ALREADY_EXISTS,
+                f"本地文件已存在: {local}",
+                remediation="传入 overwrite=true 覆盖。",
+            )
+        local.parent.mkdir(parents=True, exist_ok=True)
+        guest = self._validate_guest_path(guest_path)
+        provider = self.provider(vm_name)
+        result = await provider.guest_download(
+            guest,
+            local,
+            overwrite=overwrite,
+            timeout_sec=timeout_sec,
+        )
+        size = local.stat().st_size if local.exists() else result.get("bytes", 0)
+        if size > self.config.server.max_transfer_bytes:
+            raise VMError(
+                ErrorCode.FILE_TOO_LARGE,
+                f"下载文件超过限制: {size} > {self.config.server.max_transfer_bytes}",
+                details={"local_path": str(local), "bytes": size},
+            )
+        return {
+            "ok": True,
+            "vm": vm.name,
+            "guest_path": guest,
+            "local_path": str(local),
+            "bytes": size,
+        }
+
+    async def guest_list_dir(self, vm_name: str, guest_path: str) -> dict[str, Any]:
+        vm = self.vm(vm_name)
+        guest = self._validate_guest_path(guest_path)
+        provider = self.provider(vm_name)
+        os_type = await provider.guest_os()
+        if os_type == "windows":
+            command = (
+                f"Get-ChildItem -LiteralPath {_quote_powershell(guest)} | "
+                "ForEach-Object { if ($_.PSIsContainer) { $_.Name + '/' } else { $_.Name } }"
+            )
+            shell = "powershell"
+        elif os_type == "linux":
+            command = f"ls -1 -p -- {_quote_posix(guest)}"
+            shell = "bash"
+        else:
+            raise VMError(
+                ErrorCode.CONFIG_ERROR,
+                f"无法判断虚拟机 {vm.name} 的 Guest OS，请在配置中设置 os=windows/linux",
+            )
+        job = await self.guest_command(
+            vm_name,
+            command,
+            shell=shell,
+            timeout_sec=30,
+            wait_sec=10,
+        )
+        if job["state"] != TaskState.SUCCEEDED.value:
+            return {
+                "ok": job["state"] == TaskState.RUNNING.value,
+                "vm": vm.name,
+                "guest_path": guest,
+                "state": job["state"],
+                "job": job,
+                "entries": [],
+            }
+        entries: list[dict[str, Any]] = []
+        for line in job["stdout"].splitlines():
+            name = line.strip()
+            if not name:
+                continue
+            is_dir = name.endswith("/")
+            entries.append({"name": name.rstrip("/"), "is_dir": is_dir})
+        return {
+            "ok": True,
+            "vm": vm.name,
+            "guest_path": guest,
+            "entries": entries,
+            "count": len(entries),
+        }
+
     # ----------------------------------------------------------------- actions
     async def vm_action(
         self,
@@ -1078,6 +1261,14 @@ class LabService:
     # ------------------------------------------------------------------- misc
     def task_list(self, vm: str | None = None, limit: int = 50) -> list[TaskRecord]:
         return self.tasks.list(vm=vm, limit=limit)
+
+
+def _quote_powershell(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _quote_posix(value: str) -> str:
+    return "'" + value.replace("'", "'\\''") + "'"
 
 
 def _diagnose_vmware_console(vm: VMConfig, *, running: bool) -> dict[str, Any]:

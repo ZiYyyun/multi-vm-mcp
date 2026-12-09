@@ -135,11 +135,18 @@ class ServerConfig(BaseModel):
     search_paths: list[str] = Field(default_factory=list)
     vnc_host: str = "127.0.0.1"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    file_transfer_root: str | None = None
+    max_transfer_bytes: int = Field(default=100_000_000, ge=1024, le=2_000_000_000)
 
     def resolved_state_dir(self) -> Path:
         if self.state_dir:
             return Path(self.state_dir).expanduser().resolve()
         return default_state_dir()
+
+    def resolved_transfer_root(self) -> Path:
+        if self.file_transfer_root:
+            return Path(self.file_transfer_root).expanduser().resolve()
+        return (self.resolved_state_dir() / "transfers").resolve()
 
 
 class AppConfig(BaseModel):
@@ -220,6 +227,9 @@ def _server_table(server: ServerConfig) -> tomlkit.items.Table:
         table["search_paths"] = server.search_paths
     table["vnc_host"] = server.vnc_host
     table["log_level"] = server.log_level
+    if server.file_transfer_root:
+        table["file_transfer_root"] = server.file_transfer_root
+    table["max_transfer_bytes"] = server.max_transfer_bytes
     return table
 
 

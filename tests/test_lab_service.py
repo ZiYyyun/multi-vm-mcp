@@ -72,6 +72,54 @@ async def test_guest_command_job_roundtrip(lab_service):
     assert final["exit_code"] == 0
 
 
+async def test_guest_file_transfer(lab_service):
+    root = lab_service.state_dir / "transfers"
+    root.mkdir(parents=True, exist_ok=True)
+    local = root / "upload.txt"
+    local.write_text("hello", encoding="utf-8")
+
+    uploaded = await lab_service.guest_upload("test", str(local), "/tmp/upload.txt")
+    assert uploaded["ok"] is True
+    assert uploaded["bytes"] == 5
+    provider = lab_service.provider("test")
+    assert provider.uploads[0][1] == "/tmp/upload.txt"
+
+    downloaded = await lab_service.guest_download(
+        "test", "/tmp/download.txt", "download.txt"
+    )
+    assert downloaded["ok"] is True
+    assert (root / "download.txt").read_bytes() == b"downloaded"
+
+
+async def test_file_transfer_paths_are_restricted(lab_service, tmp_path):
+    root = lab_service.state_dir / "transfers"
+    root.mkdir(parents=True, exist_ok=True)
+    inside = root / "inside.txt"
+    inside.write_text("x", encoding="utf-8")
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x", encoding="utf-8")
+    with pytest.raises(VMError) as exc:
+        await lab_service.guest_upload("test", str(outside), "/tmp/x")
+    assert exc.value.code is ErrorCode.PATH_NOT_ALLOWED
+
+    with pytest.raises(VMError) as exc:
+        await lab_service.guest_upload("test", str(inside), "/tmp/../etc/passwd")
+    assert exc.value.code is ErrorCode.PATH_NOT_ALLOWED
+
+    existing = root / "exists.txt"
+    existing.write_text("old", encoding="utf-8")
+    with pytest.raises(VMError) as exc:
+        await lab_service.guest_download("test", "/tmp/x", "exists.txt")
+    assert exc.value.code is ErrorCode.FILE_ALREADY_EXISTS
+
+
+async def test_guest_list_dir(lab_service):
+    result = await lab_service.guest_list_dir("test", "/tmp")
+    assert result["ok"] is True
+    assert result["entries"][0]["name"] == "hello"
+
+
 async def test_vm_action_read_only_and_operation(lab_service):
     status = await lab_service.vm_action("test", "status")
     assert status["status"]["running"] is True

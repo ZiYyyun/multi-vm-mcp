@@ -34,6 +34,8 @@ class FakeProvider(BaseProvider):
         self.actions: list[ConsoleAction] = []
         self.pasted: list[str] = []
         self.power_calls: list[tuple[str, str, bool]] = []
+        self.uploads: list[tuple] = []
+        self.downloads: list[tuple] = []
         self._polls: dict[str, int] = {}
 
     @classmethod
@@ -104,6 +106,35 @@ class FakeProvider(BaseProvider):
 
     async def console_observe(self, display: int = 0) -> Frame:
         return Frame(data=tiny_png(), width=100, height=80, format="png")
+
+    async def guest_os(self) -> str:
+        return "linux"
+
+    async def guest_file_exists(self, guest_path: str) -> bool:
+        return False
+
+    async def guest_upload(
+        self,
+        local_path,
+        guest_path: str,
+        *,
+        overwrite: bool = False,
+        timeout_sec: int = 300,
+    ) -> dict:
+        self.uploads.append((local_path, guest_path, overwrite))
+        return {"bytes": local_path.stat().st_size}
+
+    async def guest_download(
+        self,
+        guest_path: str,
+        local_path,
+        *,
+        overwrite: bool = False,
+        timeout_sec: int = 300,
+    ) -> dict:
+        self.downloads.append((guest_path, local_path, overwrite))
+        local_path.write_bytes(b"downloaded")
+        return {"bytes": 10}
 
     async def console_input(self, action: ConsoleAction) -> None:
         if action.type == "move" and action.x is not None and action.x < 0:

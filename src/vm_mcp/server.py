@@ -408,6 +408,61 @@ async def command_read(job_id: str, wait_sec: int = 5) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# guest files
+# ---------------------------------------------------------------------------
+@mcp.tool(annotations=_annotations("Upload file to guest"))
+async def guest_upload(
+    vm: str,
+    local_path: str,
+    guest_path: str,
+    overwrite: bool = False,
+    timeout_sec: int = 300,
+) -> Any:
+    """把文件从本机传输到 Guest。
+
+    local_path 必须在配置的文件传输根目录内；guest_path 必须是绝对路径。
+    """
+    return await _execute(
+        lambda service: service.guest_upload(
+            vm, local_path, guest_path, overwrite=overwrite, timeout_sec=timeout_sec
+        ),
+        tool="guest_upload",
+        vm=vm,
+    )
+
+
+@mcp.tool(annotations=_annotations("Download file from guest"))
+async def guest_download(
+    vm: str,
+    guest_path: str,
+    local_path: str,
+    overwrite: bool = False,
+    timeout_sec: int = 300,
+) -> Any:
+    """把 Guest 文件下载到本机传输根目录。
+
+    local_path 必须在配置的文件传输根目录内；guest_path 必须是绝对路径。
+    """
+    return await _execute(
+        lambda service: service.guest_download(
+            vm, guest_path, local_path, overwrite=overwrite, timeout_sec=timeout_sec
+        ),
+        tool="guest_download",
+        vm=vm,
+    )
+
+
+@mcp.tool(annotations=_annotations("List guest directory", read_only=True, idempotent=True))
+async def guest_list_dir(vm: str, guest_path: str) -> Any:
+    """列出 Guest 目录内容；返回名称与 is_dir。"""
+    return await _execute(
+        lambda service: service.guest_list_dir(vm, guest_path),
+        tool="guest_list_dir",
+        vm=vm,
+    )
+
+
+# ---------------------------------------------------------------------------
 # power / snapshots
 # ---------------------------------------------------------------------------
 @mcp.tool(annotations=_annotations("VM power and snapshot action", destructive=True))

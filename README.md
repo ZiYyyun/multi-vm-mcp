@@ -9,7 +9,7 @@
 ![MCP](https://img.shields.io/badge/MCP-stdio-6E56CF)
 ![VMware](https://img.shields.io/badge/VMware-Workstation-607078)
 ![VirtualBox](https://img.shields.io/badge/VirtualBox-7.x-183A61)
-![Tests](https://img.shields.io/badge/tests-51%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-54%20passed-brightgreen)
 ![CI](https://github.com/ZiYyyun/multi-vm-mcp/actions/workflows/ci.yml/badge.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white)
 
@@ -50,6 +50,7 @@
 | Unicode 粘贴 | 向已聚焦输入框粘贴中文或长文本；依赖 Guest Tools / 剪贴板工具 |
 | 登录框输入 | 使用已保存用户名或密码输入，不向 Agent 返回凭据文本 |
 | Guest 命令 | Windows CMD/PowerShell、Linux Bash/Sh，异步任务与输出回读 |
+| Guest 文件 | 上传、下载、列出目录；本地路径限制在传输根目录内，Guest 路径必须是绝对路径 |
 | 电源管理 | 启动、正常关机、强制断电、重启、暂停、恢复、挂起、保存状态 |
 | 快照管理 | 列出、创建、恢复、删除；恢复后旧观察编号自动失效 |
 | 状态查询 | 运行状态、VMware Tools / Guest Additions、Guest IP |
@@ -83,7 +84,7 @@ flowchart LR
     F --> I["VirtualBox 虚拟机"]
 ```
 
-- **MCP 层**：13 个工具，输入校验、结构化错误、图像内容返回。
+- **MCP 层**：16 个工具，输入校验、结构化错误、图像内容返回。
 - **服务层**：观察编号、每 VM 串行锁、后台任务、操作状态机。
 - **Provider 层**：统一接口，能力声明（截图、鼠标、Unicode 粘贴、Guest 命令等）。
 - **存储层**：SQLite 保存命令任务与操作记录；系统 keyring 保存凭据。
@@ -160,7 +161,7 @@ python -m pip install -e ".[dev]"
 .\.venv\Scripts\vm-mcp.exe install cursor --print
 ```
 
-重启客户端后，应该能看到 `multi-vm-mcp` 提供的 13 个工具。
+重启客户端后，应该能看到 `multi-vm-mcp` 提供的 16 个工具。
 
 ### 配置示例
 
@@ -169,6 +170,8 @@ python -m pip install -e ".[dev]"
 state_dir = "C:/Users/you/AppData/Local/vmboxs-mcp"
 default_command_timeout = 120
 command_output_limit = 200000
+file_transfer_root = "C:/Users/you/vm-mcp-transfers"
+max_transfer_bytes = 100000000
 vnc_host = "127.0.0.1"
 log_level = "INFO"
 
@@ -207,10 +210,13 @@ credential = "ubuntu-lab"
 | 7 | `console_wait_for_change` | 等待画面相对指定观察发生变化，返回 `changed` 标记 | 否 |
 | 8 | `console_paste` | 向已聚焦输入框粘贴 Unicode/长文本 | 是（Guest 输入） |
 | 9 | `console_type_saved` | 输入已保存的用户名/密码，不返回凭据 | 是（Guest 输入） |
-| 10 | `guest_command` | 通过 Guest Tools 执行命令，返回 `job_id` | 是（Guest 命令） |
-| 11 | `command_read` | 读取同一命令任务的状态与输出 | 否 |
-| 12 | `vm_action` | 电源、快照、Tools、IP、运行状态 | 电源/快照会修改 VM |
-| 13 | `vm_operation_read` | 查询电源/快照操作的最终结果 | 否 |
+| 10 | `guest_upload` | 从传输根目录上传文件到 Guest | 是（Guest 文件） |
+| 11 | `guest_download` | 从 Guest 下载文件到传输根目录 | 是（本机文件） |
+| 12 | `guest_list_dir` | 列出 Guest 目录内容 | 否 |
+| 13 | `guest_command` | 通过 Guest Tools 执行命令，返回 `job_id` | 是（Guest 命令） |
+| 14 | `command_read` | 读取同一命令任务的状态与输出 | 否 |
+| 15 | `vm_action` | 电源、快照、Tools、IP、运行状态 | 电源/快照会修改 VM |
+| 16 | `vm_operation_read` | 查询电源/快照操作的最终结果 | 否 |
 
 ### `vm_action` 的 action
 
@@ -283,7 +289,7 @@ stateDiagram-v2
 
 把 [AI_GUIDE.md](AI_GUIDE.md) 交给你的 Agent，或让它加载 Trae 项目技能 [.trae/skills/multi-vm-mcp/SKILL.md](.trae/skills/multi-vm-mcp/SKILL.md)。它会知道：
 
-- 13 个工具的参数、返回结构和调用顺序
+- 16 个工具的参数、返回结构和调用顺序
 - 观察编号、命令任务、VM 操作三套状态机
 - 常见错误码与恢复动作
 - 哪些操作必须先征得用户确认
@@ -325,7 +331,7 @@ use console_type_saved for saved usernames and passwords.
 - **VMware Workstation**：已在 Windows 宿主机的 CentOS 8 虚拟机上验证 VNC 截图、鼠标移动、批量动作、过期观察拒绝、快照列表。
 - **VirtualBox 7.2**：Provider、截图、键盘、Guest 控制、电源与快照代码路径已实现；真实鼠标/键盘和 Guest 命令仍需要在运行中的 VBox 虚拟机上做进一步实测。
 - **Guest 命令**：单元测试与命令构造测试通过；真机执行需要配置 Guest 用户名和密码。
-- **测试**：`pytest` 51 项通过，`ruff` 无告警。
+- **测试**：`pytest` 54 项通过，`ruff` 无告警。
 
 ---
 
@@ -337,6 +343,8 @@ use console_type_saved for saved usernames and passwords.
 - `guest_command` 等价于在虚拟机内执行任意代码，只应在授权虚拟机上使用。
 - `power_off`、`snapshot_restore`、`snapshot_delete` 需要 `confirm=true`。
 - 修改前建议先创建快照；恢复快照后必须重新 `console_observe`。
+- 文件上传/下载的本地路径限制在 `server.file_transfer_root`（默认 `state_dir/transfers`）。
+- Guest 文件路径必须是绝对路径，拒绝 `..` 穿越；默认单文件上限 100 MB。
 
 ---
 
@@ -363,7 +371,7 @@ GitHub Actions 会在 Windows 和 Linux 上自动运行 ruff、pytest 和轮子�
 
 ```text
 src/vm_mcp/
-  server.py              # 13 个 FastMCP 工具
+  server.py              # 16 个 FastMCP 工具
   cli.py                 # init / discover / vm / credential / console / doctor / install
   config.py              # TOML 配置与路径
   credentials.py         # 系统 keyring

@@ -7,7 +7,7 @@
 
 ## 0. 一句话理解
 
-`multi-vm-mcp` 是一个本地 stdio MCP Server。它把 VMware Workstation 与 VirtualBox 的操作包装成 13 个工具，核心是三条互相独立的链路：
+`multi-vm-mcp` 是一个本地 stdio MCP Server。它把 VMware Workstation 与 VirtualBox 的操作包装成 16 个工具，核心是三条互相独立的链路：
 
 ```text
 GUI 链路：console_observe → console_action / console_batch → 重新 observe
@@ -100,7 +100,23 @@ GUI 链路：console_observe → console_action / console_batch → 重新 obser
 - Linux Guest 默认 `auto` 使用 `/bin/sh`；
 - Guest 命令默认**非交互式**，不要用它运行需要 TTY 的程序。
 
-### 2.4 电源与快照
+### 2.4 Guest 文件
+
+| 工具 | 参数 | 返回 |
+|---|---|---|
+| `guest_upload` | `vm`、`local_path`、`guest_path`、`overwrite?`、`timeout_sec?` | 本地路径、Guest 路径、字节数 |
+| `guest_download` | `vm`、`guest_path`、`local_path`、`overwrite?`、`timeout_sec?` | 本地路径、Guest 路径、字节数 |
+| `guest_list_dir` | `vm`、`guest_path` | 目录项 `name`、`is_dir`；可能返回运行中的 `job` |
+
+文件规则：
+
+- `local_path` 必须位于 `server.file_transfer_root` 下；默认是 `state_dir/transfers`。相对路径会相对该根目录解析。
+- `guest_path` 必须是绝对路径，且不能包含 `..`。
+- 目标已存在时必须显式传 `overwrite=true`。
+- 默认单文件上限 `max_transfer_bytes` 为 100 MB。
+- `guest_list_dir` 依赖 Guest 命令；如果返回 `state=running`，用 `command_read` 继续等待。
+
+### 2.5 电源与快照
 
 | 工具 | 参数 | 返回 |
 |---|---|---|
@@ -233,7 +249,33 @@ vm_operation_read(operation_id) → running / succeeded / failed / unknown
 - 不要用 `guest_command` 做 GUI 操作；GUI 用 `console_*`。
 - 不要用 `guest_command` 运行交互式安装器；这类任务需要 GUI 或预置应答文件。
 
-### 4.4 修改前创建快照
+### 4.4 上传/下载文件
+
+```text
+1. guest_upload(
+     vm="ubuntu-lab",
+     local_path="scripts/run.sh",
+     guest_path="/tmp/run.sh",
+     overwrite=true
+   )
+2. guest_command(vm="ubuntu-lab", command="sh /tmp/run.sh", shell="bash")
+3. guest_download(
+     vm="ubuntu-lab",
+     guest_path="/tmp/result.txt",
+     local_path="results/result.txt"
+   )
+4. guest_list_dir(vm="ubuntu-lab", guest_path="/tmp")
+```
+
+要点：
+
+- `local_path` 相对 `file_transfer_root` 解析；绝对路径也必须位于该根目录内。
+- `guest_path` 必须是绝对路径，不能包含 `..`。
+- 目标已存在时传 `overwrite=true`；否则返回 `FILE_ALREADY_EXISTS`。
+- `guest_list_dir` 可能返回 `state=running`，用 `command_read` 继续等待。
+- 不要把密码或私钥文件上传/下载到不受控目录；先征得用户同意。
+
+### 4.5 修改前创建快照
 
 ```text
 1. 向用户确认要修改的内容与快照名称
@@ -242,7 +284,7 @@ vm_operation_read(operation_id) → running / succeeded / failed / unknown
 4. 确认 succeeded 后再开始修改
 ```
 
-### 4.5 恢复快照并启动
+### 4.6 恢复快照并启动
 
 ```text
 1. 向用户确认要恢复的快照名称；这会丢失当前状态
@@ -413,6 +455,10 @@ MCP 返回两部分内容：
 |---|---|---|
 | `STALE_OBSERVATION` | 观察编号过期/不属于该 VM | 重新 `console_observe`，不要重放旧动作 |
 | `INVALID_ARGUMENT` | 参数非法或坐标超出截图范围 | 重新观察，按返回画面的宽高计算坐标；必要时缩小 `crop` |
+| `FILE_NOT_FOUND` | 本地或 Guest 文件不存在 | 检查路径；Guest 路径必须是绝对路径 |
+| `FILE_ALREADY_EXISTS` | 目标文件已存在 | 用户确认后传 `overwrite=true` |
+| `FILE_TOO_LARGE` | 超过 `max_transfer_bytes` | 让用户提高配置上限或换小文件 |
+| `PATH_NOT_ALLOWED` | 本地路径不在传输根目录，或 Guest 路径含 `..` | 使用 `file_transfer_root` 内的路径；Guest 路径不要包含 `..` |
 | `CONSOLE_NOT_READY` | VNC 未启用、端口不可达或控制台未就绪 | 提醒用户关机后运行 `vm-mcp console prepare <vm>`，再启动；可用 `credential test --field vnc` 验证 |
 | `VM_NOT_RUNNING` | 虚拟机未运行 | `vm_action start`，轮询 operation_id |
 | `VM_MUST_BE_OFF` | 操作要求关机 | 先 `shutdown`；或用户同意后 `force=true` |
@@ -442,6 +488,7 @@ MCP 返回两部分内容：
 7. **不要擅自改配置**：`vm_discover(register=true)` 会写配置文件，只在用户要求时使用。
 8. **不要绕过确认**：只有用户明确同意后才传 `confirm=true`。
 9. **截图必须问清并核对**：用户要求截图时先问清截什么、何时截；截图后必须读取图像并核对内容，不能只看元数据。
+10. **文件传输限制在传输根目录**：不要上传/下载密码、私钥或其他敏感文件，除非用户明确要求并确认路径。
 
 ---
 
@@ -454,6 +501,9 @@ MCP 返回两部分内容：
 | “看一下 win11 现在什么样” | `lab_status` → `console_observe` → **读取图像并描述** |
 | “在 win11 打开记事本，输入 hello” | `console_observe` → 点击开始菜单 → 输入 “notepad” → 回车 → `console_observe` → **核对记事本已打开** → 点击编辑区 → `console_paste("hello")` → 再观察核对 |
 | “在 ubuntu 查磁盘空间” | `guest_command(command="df -h", shell="bash")` → `command_read` |
+| “把本机脚本传到 ubuntu 并执行” | `guest_upload(local_path="scripts/run.sh", guest_path="/tmp/run.sh", overwrite=true)` → `guest_command(command="sh /tmp/run.sh", shell="bash")` |
+| “把 ubuntu 的日志下载回来” | `guest_download(guest_path="/var/log/syslog", local_path="logs/syslog.txt")` |
+| “看看 /tmp 下有什么” | `guest_list_dir(guest_path="/tmp")`；如果返回 running，用 `command_read` |
 | “改配置前先存个快照” | `vm_action(snapshot_create, snapshot_name="before-config")` → `vm_operation_read` |
 | “恢复到 before-config 然后启动” | `vm_action(snapshot_restore, snapshot_name="before-config", force=true, confirm=true)` → `vm_operation_read` → `vm_action(start)` → `vm_operation_read` → `console_observe` |
 | “用保存的账号登录 win11” | `console_observe` → 点击用户名框 → `console_type_saved(username)` → Tab → `console_type_saved(password, submit=true)` → 观察核对登录结果 |
@@ -504,6 +554,12 @@ For command work:
 - Call guest_command and keep the returned job_id.
 - While state is running, call command_read with the same job_id. Never re-run a long command.
 - Check exit_code and stderr before reporting success.
+
+For file work:
+- Use guest_upload, guest_download, or guest_list_dir.
+- Local paths must stay under the configured file_transfer_root; guest paths must be absolute
+  and must not contain "..".
+- Ask the user before transferring passwords, private keys, or other sensitive files.
 
 For power and snapshots:
 - Call vm_action and keep the returned operation_id.

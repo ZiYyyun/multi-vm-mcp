@@ -306,6 +306,42 @@ class BaseProvider(ABC):
     async def guest_exec_kill(self, handle: GuestJobHandle) -> None:
         return None
 
+    # ------------------------------------------------------------------- files
+    async def guest_os(self) -> str:
+        return self.vm.os
+
+    async def guest_file_exists(self, guest_path: str) -> bool:
+        raise VMError(
+            ErrorCode.CAPABILITY_UNSUPPORTED,
+            f"{self.kind.value} Provider 不支持 Guest 文件检查",
+        )
+
+    async def guest_upload(
+        self,
+        local_path: Path,
+        guest_path: str,
+        *,
+        overwrite: bool = False,
+        timeout_sec: int = 300,
+    ) -> dict[str, Any]:
+        raise VMError(
+            ErrorCode.CAPABILITY_UNSUPPORTED,
+            f"{self.kind.value} Provider 不支持 Guest 文件上传",
+        )
+
+    async def guest_download(
+        self,
+        guest_path: str,
+        local_path: Path,
+        *,
+        overwrite: bool = False,
+        timeout_sec: int = 300,
+    ) -> dict[str, Any]:
+        raise VMError(
+            ErrorCode.CAPABILITY_UNSUPPORTED,
+            f"{self.kind.value} Provider 不支持 Guest 文件下载",
+        )
+
     # ----------------------------------------------------------------- console
     @abstractmethod
     async def console_observe(self, display: int = 0) -> Frame:
