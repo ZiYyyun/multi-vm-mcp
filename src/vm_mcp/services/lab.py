@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -44,6 +45,8 @@ from ..providers import create_provider, discover_all, provider_availability
 from ..providers.base import BaseProvider, ProviderContext
 
 logger = logging.getLogger("vm_mcp.lab")
+
+ProgressCallback = Callable[[float, float | None, str | None], Awaitable[None]]
 
 _READ_ONLY_ACTIONS = {"status", "tools_status", "ip", "snapshot_list"}
 _POWER_ACTIONS = {
@@ -839,18 +842,43 @@ class LabService:
             await self._wait_for_command(job_id, wait_sec)
         return self.command_view(job_id)
 
-    async def command_wait(self, job_id: str, timeout_sec: int = 30) -> dict[str, Any]:
+    async def command_wait(
+        self,
+        job_id: str,
+        timeout_sec: int = 30,
+        *,
+        progress: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
         if not 1 <= timeout_sec <= 300:
             raise VMError(ErrorCode.INVALID_ARGUMENT, "timeout_sec 必须在 1-300 之间")
         record = self.tasks.get(job_id)
         if record.kind is not TaskKind.COMMAND:
             raise VMError(ErrorCode.INVALID_ARGUMENT, "该编号不是命令任务")
-        await self._wait_for_command(job_id, timeout_sec)
+
+        started = time.monotonic()
+        last_report = 0.0
+        if progress:
+            await progress(0, timeout_sec, "开始等待命令任务")
+        while True:
+            record = self.tasks.get(job_id)
+            if record.state not in {TaskState.PENDING, TaskState.RUNNING}:
+                break
+            elapsed = time.monotonic() - started
+            if elapsed >= timeout_sec:
+                break
+            if progress and elapsed - last_report >= 1.0:
+                await progress(elapsed, timeout_sec, "等待命令任务完成")
+                last_report = elapsed
+            await asyncio.sleep(0.25)
+
         view = self.command_view(job_id)
         view["wait_timed_out"] = view["state"] in {
             TaskState.PENDING.value,
             TaskState.RUNNING.value,
         }
+        if progress:
+            message = "等待超时，任务仍在运行" if view["wait_timed_out"] else "等待结束"
+            await progress(timeout_sec, timeout_sec, message)
         return view
 
     async def command_cancel(self, job_id: str) -> dict[str, Any]:
@@ -1329,24 +1357,42 @@ class LabService:
             )
 
     async def operation_wait(
-        self, operation_id: str, timeout_sec: int = 30
+        self,
+        operation_id: str,
+        timeout_sec: int = 30,
+        *,
+        progress: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         if not 1 <= timeout_sec <= 300:
             raise VMError(ErrorCode.INVALID_ARGUMENT, "timeout_sec 必须在 1-300 之间")
         record = self.tasks.get(operation_id)
         if record.kind is not TaskKind.OPERATION:
             raise VMError(ErrorCode.INVALID_ARGUMENT, "该编号不是 VM 操作")
-        deadline = time.monotonic() + timeout_sec
-        while time.monotonic() < deadline:
+
+        started = time.monotonic()
+        last_report = 0.0
+        if progress:
+            await progress(0, timeout_sec, "开始等待 VM 操作")
+        while True:
             record = self.tasks.get(operation_id)
             if record.state not in {TaskState.PENDING, TaskState.RUNNING}:
                 break
+            elapsed = time.monotonic() - started
+            if elapsed >= timeout_sec:
+                break
+            if progress and elapsed - last_report >= 1.0:
+                await progress(elapsed, timeout_sec, "等待 VM 操作完成")
+                last_report = elapsed
             await asyncio.sleep(0.25)
+
         view = self.operation_read(operation_id)
         view["wait_timed_out"] = view["state"] in {
             TaskState.PENDING.value,
             TaskState.RUNNING.value,
         }
+        if progress:
+            message = "等待超时，操作仍在运行" if view["wait_timed_out"] else "等待结束"
+            await progress(timeout_sec, timeout_sec, message)
         return view
 
     def operation_read(self, operation_id: str) -> dict[str, Any]:

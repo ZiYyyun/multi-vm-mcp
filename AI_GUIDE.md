@@ -94,7 +94,7 @@ GUI 链路：console_observe → console_action / console_batch → 重新 obser
 |---|---|---|
 | `guest_command` | `vm`、`command`、`shell?`、`cwd?`、`env?`、`timeout_sec?`、`wait_sec?` | `job_id`、状态、已产生的输出、退出码 |
 | `command_read` | `job_id`、`wait_sec?` | 同一任务的最新状态与输出 |
-| `command_wait` | `job_id`、`timeout_sec?` | 等待结束；返回最终状态与 `wait_timed_out` |
+| `command_wait` | `job_id`、`timeout_sec?` | 等待结束；返回最终状态与 `wait_timed_out`；支持 progress 通知 |
 | `command_cancel` | `job_id` | 终止运行中的任务并标记 `cancelled`；已结束任务原样返回 |
 | `job_list` | `vm?`、`state?`、`kind?`（command/operation/all）、`limit?` | 任务摘要列表；不含完整输出 |
 
@@ -125,7 +125,7 @@ GUI 链路：console_observe → console_action / console_batch → 重新 obser
 |---|---|---|
 | `vm_action` | `vm`、`action`、`snapshot_name?`、`description?`、`include_memory?`、`force?`、`confirm?`、`start_mode?`、`delete_children?` | 只读动作直接返回；修改动作返回 `operation_id` |
 | `vm_operation_read` | `operation_id` | 操作状态、结果、错误 |
-| `vm_operation_wait` | `operation_id`、`timeout_sec?` | 等待结束；返回最终状态与 `wait_timed_out` |
+| `vm_operation_wait` | `operation_id`、`timeout_sec?` | 等待结束；返回最终状态与 `wait_timed_out`；支持 progress 通知 |
 
 `action` 取值：
 
@@ -180,6 +180,7 @@ command_cancel(job_id) → cancelled
 7. 输出过大时 `truncated=true`，需要更精确的输出时让命令自己写入 Guest 文件。
 8. 不确定某个任务是否还在跑时，先用 `job_list` 查看，再用 `command_read` 或 `command_cancel`。
 9. 不想手写轮询时用 `command_wait`；`wait_timed_out=true` 只表示等待超时，任务本身可能仍在运行。
+10. 客户端在请求里带 progressToken 时，`command_wait` 会持续发送进度通知；没有 token 时进度通知自动跳过，不影响返回结果。
 
 ### 3.3 operation_id（电源/快照）
 
@@ -195,6 +196,7 @@ vm_operation_read(operation_id) → running / succeeded / failed / unknown
 3. **不要因为超时或 unknown 直接重试**，尤其不要重复 `power_off`、`snapshot_restore`、`snapshot_delete`。
 4. 快照恢复后，必须重新 `console_observe` 才能做 GUI 动作。
 5. 不愿意手写轮询时用 `vm_operation_wait`；`wait_timed_out=true` 时不要重试破坏性动作，继续 `vm_operation_read` 或先查状态。
+6. 客户端带 progressToken 时，`vm_operation_wait` 会持续发送进度通知；没有 token 时自动跳过。
 
 ---
 

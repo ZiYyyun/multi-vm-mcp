@@ -115,6 +115,34 @@ async def test_error_payloads(mcp_server):
     assert destructive["error"]["code"] == "CONFIRMATION_REQUIRED"
 
 
+async def test_wait_tools_through_mcp(mcp_server):
+    started = _text(
+        await mcp_server.mcp.call_tool(
+            "guest_command", {"vm": "test", "command": "echo hi", "wait_sec": 0}
+        )
+    )
+    waited = _text(
+        await mcp_server.mcp.call_tool(
+            "command_wait", {"job_id": started["job_id"], "timeout_sec": 5}
+        )
+    )
+    assert waited["state"] == "succeeded"
+
+    operation = _text(
+        await mcp_server.mcp.call_tool(
+            "vm_action",
+            {"vm": "test", "action": "snapshot_create", "snapshot_name": "snap2"},
+        )
+    )
+    result = _text(
+        await mcp_server.mcp.call_tool(
+            "vm_operation_wait",
+            {"operation_id": operation["operation_id"], "timeout_sec": 5},
+        )
+    )
+    assert result["state"] == "succeeded"
+
+
 async def test_vm_action_and_operation_tools(mcp_server):
     status = _text(
         await mcp_server.mcp.call_tool("vm_action", {"vm": "test", "action": "status"})

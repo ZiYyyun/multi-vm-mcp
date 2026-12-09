@@ -9,7 +9,7 @@
 ![MCP](https://img.shields.io/badge/MCP-stdio-6E56CF)
 ![VMware](https://img.shields.io/badge/VMware-Workstation-607078)
 ![VirtualBox](https://img.shields.io/badge/VirtualBox-7.x-183A61)
-![Tests](https://img.shields.io/badge/tests-60%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-63%20passed-brightgreen)
 ![CI](https://github.com/ZiYyyun/multi-vm-mcp/actions/workflows/ci.yml/badge.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white)
 
@@ -49,7 +49,8 @@
 | 连续动作 | 一次最多 50 个短动作，返回最终画面 |
 | Unicode 粘贴 | 向已聚焦输入框粘贴中文或长文本；依赖 Guest Tools / 剪贴板工具 |
 | 登录框输入 | 使用已保存用户名或密码输入，不向 Agent 返回凭据文本 |
-| Guest 命令 | Windows CMD/PowerShell、Linux Bash/Sh，异步任务与输出回读 |
+| Guest 命令 | Windows CMD/PowerShell、Linux Bash/Sh，异步任务、输出回读、等待与取消 |
+| 进度通知 | 客户端请求 progress 时，`command_wait` / `vm_operation_wait` 在等待期间持续上报进度 |
 | Guest 文件 | 上传、下载、列出目录；本地路径限制在传输根目录内，Guest 路径必须是绝对路径 |
 | 电源管理 | 启动、正常关机、强制断电、重启、暂停、恢复、挂起、保存状态 |
 | 快照管理 | 列出、创建、恢复、删除；恢复后旧观察编号自动失效 |
@@ -215,12 +216,12 @@ credential = "ubuntu-lab"
 | 12 | `guest_list_dir` | 列出 Guest 目录内容 | 否 |
 | 13 | `guest_command` | 通过 Guest Tools 执行命令，返回 `job_id` | 是（Guest 命令） |
 | 14 | `command_read` | 读取同一命令任务的状态与输出 | 否 |
-| 15 | `command_wait` | 等待命令结束或超时，返回 `wait_timed_out` | 否 |
+| 15 | `command_wait` | 等待命令结束或超时，返回 `wait_timed_out`；支持 progress 通知 | 否 |
 | 16 | `command_cancel` | 终止运行中的命令任务，标记为 `cancelled` | 是（Guest 进程） |
 | 17 | `job_list` | 列出命令任务/VM 操作，可按 VM、状态、类型过滤 | 否 |
 | 18 | `vm_action` | 电源、快照、Tools、IP、运行状态 | 电源/快照会修改 VM |
 | 19 | `vm_operation_read` | 查询电源/快照操作的最终结果 | 否 |
-| 20 | `vm_operation_wait` | 等待电源/快照操作结束或超时 | 否 |
+| 20 | `vm_operation_wait` | 等待电源/快照操作结束或超时；支持 progress 通知 | 否 |
 
 ### `vm_action` 的 action
 
@@ -339,7 +340,7 @@ use console_type_saved for saved usernames and passwords.
 - **VMware Workstation**：已在 Windows 宿主机的 CentOS 8 虚拟机上验证 VNC 截图、鼠标移动、批量动作、过期观察拒绝、快照列表。
 - **VirtualBox 7.2**：Provider、截图、键盘、Guest 控制、电源与快照代码路径已实现；真实鼠标/键盘和 Guest 命令仍需要在运行中的 VBox 虚拟机上做进一步实测。
 - **Guest 命令**：单元测试与命令构造测试通过；真机执行需要配置 Guest 用户名和密码。
-- **测试**：`pytest` 60 项通过，`ruff` 无告警。
+- **测试**：`pytest` 63 项通过，`ruff` 无告警。
 
 ---
 

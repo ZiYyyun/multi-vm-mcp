@@ -41,10 +41,10 @@ Use the `multi-vm-mcp` MCP tools for local VMware Workstation and VirtualBox vir
 ## Commands and operations
 
 - `guest_command` returns a `job_id`. Poll `command_read` with the same `job_id`; do not re-run long commands.
-- `command_wait` blocks until the job ends or times out; check `wait_timed_out` before assuming completion.
+- `command_wait` blocks until the job ends or times out; check `wait_timed_out` before assuming completion. It reports MCP progress when the client sends a progress token.
 - `command_cancel` stops a running guest command and marks it `cancelled`; never re-run a cancelled job to "replace" it.
 - `job_list` lists command jobs and VM operations by VM, state, and kind when you do not have the id.
-- `vm_action` returns an `operation_id` for power and snapshot changes. Poll `vm_operation_read`, or use `vm_operation_wait` for a bounded wait.
+- `vm_action` returns an `operation_id` for power and snapshot changes. Poll `vm_operation_read`, or use `vm_operation_wait` for a bounded wait with progress notifications.
 - `power_off`, `snapshot_restore`, and `snapshot_delete` require explicit user approval and `confirm=true`.
 - Never reveal passwords. Use `console_type_saved` for saved credentials.
 

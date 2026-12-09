@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Literal
 
-from mcp.server.fastmcp import FastMCP, Image
+from mcp.server.fastmcp import Context, FastMCP, Image
 from mcp.types import TextContent, ToolAnnotations
 
 from .errors import ErrorCode, VMError
@@ -124,6 +124,20 @@ async def _execute(
                 "message": str(exc),
             },
         }
+
+
+def _progress_callback(ctx: Context | None):
+    async def report(
+        progress: float, total: float | None, message: str | None = None
+    ) -> None:
+        if ctx is None:
+            return
+        try:
+            await ctx.report_progress(progress, total, message)
+        except Exception:  # pragma: no cover - 通知失败不应中断工具
+            logger.debug("progress notification failed", exc_info=True)
+
+    return report
 
 
 def _observation_content(observation: Observation, extra: dict[str, Any] | None = None):
@@ -409,10 +423,19 @@ async def command_read(job_id: str, wait_sec: int = 5) -> Any:
 
 
 @mcp.tool(annotations=_annotations("Wait for command job", read_only=True, idempotent=True))
-async def command_wait(job_id: str, timeout_sec: int = 30) -> Any:
-    """等待命令任务结束或超时；返回最终状态，wait_timed_out 表示仍未结束。"""
+async def command_wait(
+    job_id: str,
+    timeout_sec: int = 30,
+    ctx: Context | None = None,
+) -> Any:
+    """等待命令任务结束或超时；返回最终状态，wait_timed_out 表示仍未结束。
+
+    客户端请求 progress 时，等待期间会持续上报进度。
+    """
     return await _execute(
-        lambda service: service.command_wait(job_id, timeout_sec),
+        lambda service: service.command_wait(
+            job_id, timeout_sec, progress=_progress_callback(ctx)
+        ),
         tool="command_wait",
     )
 
@@ -500,10 +523,19 @@ async def guest_list_dir(vm: str, guest_path: str) -> Any:
 # power / snapshots
 # ---------------------------------------------------------------------------
 @mcp.tool(annotations=_annotations("Wait for VM operation", read_only=True, idempotent=True))
-async def vm_operation_wait(operation_id: str, timeout_sec: int = 30) -> Any:
-    """等待电源/快照操作结束或超时；返回最终状态，wait_timed_out 表示仍未结束。"""
+async def vm_operation_wait(
+    operation_id: str,
+    timeout_sec: int = 30,
+    ctx: Context | None = None,
+) -> Any:
+    """等待电源/快照操作结束或超时；返回最终状态，wait_timed_out 表示仍未结束。
+
+    客户端请求 progress 时，等待期间会持续上报进度。
+    """
     return await _execute(
-        lambda service: service.operation_wait(operation_id, timeout_sec),
+        lambda service: service.operation_wait(
+            operation_id, timeout_sec, progress=_progress_callback(ctx)
+        ),
         tool="vm_operation_wait",
     )
 

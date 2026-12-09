@@ -139,6 +139,43 @@ async def test_operation_wait_returns_final_state(lab_service):
     assert result["wait_timed_out"] is False
 
 
+async def test_command_wait_reports_progress(lab_service):
+    provider = lab_service.provider("test")
+    provider.hang = True
+    started = await lab_service.guest_command("test", "sleep 30", wait_sec=0)
+
+    events: list[tuple[float, float | None]] = []
+
+    async def report(value, total, message=None):
+        events.append((value, total))
+
+    result = await lab_service.command_wait(
+        started["job_id"], timeout_sec=1, progress=report
+    )
+    assert result["wait_timed_out"] is True
+    assert events[0] == (0, 1)
+    assert events[-1] == (1, 1)
+    await lab_service.command_cancel(started["job_id"])
+
+
+async def test_operation_wait_reports_progress(lab_service):
+    started = await lab_service.vm_action(
+        "test", "snapshot_create", snapshot_name="snap2"
+    )
+
+    events: list[tuple[float, float | None]] = []
+
+    async def report(value, total, message=None):
+        events.append((value, total))
+
+    result = await lab_service.operation_wait(
+        started["operation_id"], timeout_sec=5, progress=report
+    )
+    assert result["state"] == "succeeded"
+    assert events[0] == (0, 5)
+    assert events[-1] == (5, 5)
+
+
 async def test_guest_file_transfer(lab_service):
     root = lab_service.state_dir / "transfers"
     root.mkdir(parents=True, exist_ok=True)
