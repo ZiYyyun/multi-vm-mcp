@@ -32,6 +32,8 @@ async def test_all_tools_registered(mcp_server):
         "console_type_saved",
         "guest_command",
         "command_read",
+        "command_cancel",
+        "job_list",
         "guest_upload",
         "guest_download",
         "guest_list_dir",
@@ -46,6 +48,7 @@ async def test_all_tools_registered(mcp_server):
     assert by_name["vm_operation_read"].annotations.idempotentHint is True
     assert by_name["guest_upload"].annotations.readOnlyHint is False
     assert by_name["guest_list_dir"].annotations.readOnlyHint is True
+    assert by_name["job_list"].annotations.readOnlyHint is True
 
 
 async def test_audit_log_records_safe_metadata_only(mcp_server):

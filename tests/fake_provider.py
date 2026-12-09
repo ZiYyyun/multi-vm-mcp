@@ -36,6 +36,8 @@ class FakeProvider(BaseProvider):
         self.power_calls: list[tuple[str, str, bool]] = []
         self.uploads: list[tuple] = []
         self.downloads: list[tuple] = []
+        self.kills: list[GuestJobHandle] = []
+        self.hang = False
         self._polls: dict[str, int] = {}
 
     @classmethod
@@ -98,11 +100,16 @@ class FakeProvider(BaseProvider):
         )
 
     async def guest_exec_poll(self, handle: GuestJobHandle) -> CommandResult:
+        if self.hang:
+            return CommandResult(state=TaskState.RUNNING, stdout="partial\n")
         remaining = int(handle.data.get("polls", 0))
         if remaining > 0:
             handle.data["polls"] = remaining - 1
             return CommandResult(state=TaskState.RUNNING, stdout="partial\n")
         return CommandResult(state=TaskState.SUCCEEDED, stdout="hello\n", exit_code=0)
+
+    async def guest_exec_kill(self, handle: GuestJobHandle) -> None:
+        self.kills.append(handle)
 
     async def console_observe(self, display: int = 0) -> Frame:
         return Frame(data=tiny_png(), width=100, height=80, format="png")

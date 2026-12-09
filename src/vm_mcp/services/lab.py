@@ -839,6 +839,85 @@ class LabService:
             await self._wait_for_command(job_id, wait_sec)
         return self.command_view(job_id)
 
+    async def command_cancel(self, job_id: str) -> dict[str, Any]:
+        record = self.tasks.get(job_id)
+        if record.kind is not TaskKind.COMMAND:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "该编号不是命令任务")
+        if record.state not in {TaskState.PENDING, TaskState.RUNNING}:
+            return self.command_view(job_id)
+
+        handle_data = record.data.get("handle")
+        kill_error: dict[str, Any] | None = None
+        if handle_data:
+            handle = GuestJobHandle.from_dict(handle_data)
+            try:
+                await self.provider(handle.vm).guest_exec_kill(handle)
+            except VMError as exc:
+                kill_error = exc.to_dict()["error"]
+
+        worker = self._command_workers.pop(job_id, None)
+        if worker and not worker.done():
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
+
+        data: dict[str, Any] = {
+            "cancelled_at": utc_now().isoformat(),
+            "timed_out": False,
+        }
+        if kill_error:
+            data["kill_error"] = kill_error
+        self.tasks.update(job_id, state=TaskState.CANCELLED, data=data)
+        return self.command_view(job_id)
+
+    def job_list(
+        self,
+        vm: str | None = None,
+        state: str | None = None,
+        kind: str = "command",
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        if kind not in {"command", "operation", "all"}:
+            raise VMError(
+                ErrorCode.INVALID_ARGUMENT, "kind 必须是 command/operation/all"
+            )
+        task_state: TaskState | None = None
+        if state:
+            try:
+                task_state = TaskState(state)
+            except ValueError as exc:
+                raise VMError(
+                    ErrorCode.INVALID_ARGUMENT, f"不支持的 state: {state}"
+                ) from exc
+        if not 1 <= limit <= 100:
+            raise VMError(ErrorCode.INVALID_ARGUMENT, "limit 必须在 1-100 之间")
+
+        records = self.tasks.list(
+            kind=None if kind == "all" else TaskKind(kind),
+            vm=vm,
+            state=task_state,
+            limit=limit,
+        )
+        jobs: list[dict[str, Any]] = []
+        for record in records:
+            entry: dict[str, Any] = {
+                "job_id": record.id,
+                "kind": record.kind.value,
+                "vm": record.vm,
+                "state": record.state.value,
+                "updated_at": record.updated_at,
+            }
+            if record.kind is TaskKind.COMMAND:
+                entry["command"] = (record.data.get("command") or "")[:200]
+                entry["exit_code"] = record.data.get("exit_code")
+            else:
+                entry["action"] = record.data.get("action")
+                entry["snapshot_name"] = record.data.get("snapshot_name")
+            jobs.append(entry)
+        return {"ok": True, "jobs": jobs}
+
     def command_view(self, job_id: str) -> dict[str, Any]:
         record = self.tasks.get(job_id)
         return {
@@ -846,6 +925,7 @@ class LabService:
             "job_id": job_id,
             "vm": record.vm,
             "state": record.state.value,
+            "cancelled": record.state is TaskState.CANCELLED,
             "command": record.data.get("command"),
             "stdout": record.data.get("stdout", ""),
             "stderr": record.data.get("stderr", ""),

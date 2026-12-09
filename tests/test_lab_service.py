@@ -72,6 +72,45 @@ async def test_guest_command_job_roundtrip(lab_service):
     assert final["exit_code"] == 0
 
 
+async def test_command_cancel_marks_job_cancelled(lab_service):
+    provider = lab_service.provider("test")
+    provider.hang = True
+    started = await lab_service.guest_command("test", "sleep 30", wait_sec=0)
+    job_id = started["job_id"]
+
+    cancelled = await lab_service.command_cancel(job_id)
+    assert cancelled["state"] == "cancelled"
+    assert cancelled["cancelled"] is True
+    assert len(provider.kills) == 1
+
+    again = await lab_service.command_cancel(job_id)
+    assert again["state"] == "cancelled"
+    assert len(provider.kills) == 1
+
+    read = await lab_service.command_read(job_id, wait_sec=0)
+    assert read["state"] == "cancelled"
+
+
+async def test_command_cancel_rejects_unknown_job(lab_service):
+    with pytest.raises(VMError) as exc:
+        await lab_service.command_cancel("missing")
+    assert exc.value.code is ErrorCode.JOB_NOT_FOUND
+
+
+async def test_job_list_filters(lab_service):
+    await lab_service.guest_command("test", "echo one", wait_sec=5)
+
+    listing = lab_service.job_list(vm="test")
+    assert listing["ok"] is True
+    assert len(listing["jobs"]) == 1
+    assert listing["jobs"][0]["kind"] == "command"
+    assert "echo one" in listing["jobs"][0]["command"]
+
+    assert lab_service.job_list(state="cancelled")["jobs"] == []
+    with pytest.raises(VMError):
+        lab_service.job_list(state="bogus")
+
+
 async def test_guest_file_transfer(lab_service):
     root = lab_service.state_dir / "transfers"
     root.mkdir(parents=True, exist_ok=True)

@@ -7,7 +7,7 @@
 
 ## 0. 一句话理解
 
-`multi-vm-mcp` 是一个本地 stdio MCP Server。它把 VMware Workstation 与 VirtualBox 的操作包装成 16 个工具，核心是三条互相独立的链路：
+`multi-vm-mcp` 是一个本地 stdio MCP Server。它把 VMware Workstation 与 VirtualBox 的操作包装成 18 个工具，核心是三条互相独立的链路：
 
 ```text
 GUI 链路：console_observe → console_action / console_batch → 重新 observe
@@ -94,6 +94,8 @@ GUI 链路：console_observe → console_action / console_batch → 重新 obser
 |---|---|---|
 | `guest_command` | `vm`、`command`、`shell?`、`cwd?`、`env?`、`timeout_sec?`、`wait_sec?` | `job_id`、状态、已产生的输出、退出码 |
 | `command_read` | `job_id`、`wait_sec?` | 同一任务的最新状态与输出 |
+| `command_cancel` | `job_id` | 终止运行中的任务并标记 `cancelled`；已结束任务原样返回 |
+| `job_list` | `vm?`、`state?`、`kind?`（command/operation/all）、`limit?` | 任务摘要列表；不含完整输出 |
 
 `shell` 可选：`auto`、`cmd`、`powershell`、`bash`、`sh`。  
 - Windows Guest 默认 `auto` 使用 PowerShell；
@@ -162,6 +164,7 @@ stateDiagram-v2
 ```text
 guest_command → state=running, job_id
 command_read(job_id, wait_sec) → running / succeeded / failed / timed_out
+command_cancel(job_id) → cancelled
 ```
 
 铁律：
@@ -170,8 +173,10 @@ command_read(job_id, wait_sec) → running / succeeded / failed / timed_out
 2. `succeeded` 表示退出码为 0；`failed` 表示退出码非 0。
 3. `running` 状态下 `stdout`/`stderr` 可能包含部分输出；继续轮询即可。
 4. `timed_out` 表示超过 `timeout_sec`，Provider 已尽力终止 Guest 进程。
-5. MCP 重启后仍可用同一 `job_id` 继续读取。
-6. 输出过大时 `truncated=true`，需要更精确的输出时让命令自己写入 Guest 文件。
+5. `cancelled` 表示调用了 `command_cancel`；不要再对该任务重新执行同一命令。
+6. MCP 重启后仍可用同一 `job_id` 继续读取。
+7. 输出过大时 `truncated=true`，需要更精确的输出时让命令自己写入 Guest 文件。
+8. 不确定某个任务是否还在跑时，先用 `job_list` 查看，再用 `command_read` 或 `command_cancel`。
 
 ### 3.3 operation_id（电源/快照）
 
@@ -248,6 +253,8 @@ vm_operation_read(operation_id) → running / succeeded / failed / unknown
 - Windows 命令默认走 PowerShell；需要 CMD 时显式 `shell="cmd"`。
 - 不要用 `guest_command` 做 GUI 操作；GUI 用 `console_*`。
 - 不要用 `guest_command` 运行交互式安装器；这类任务需要 GUI 或预置应答文件。
+- 用户要求停止长命令时调用 `command_cancel(job_id)`；不要靠重新执行命令来“覆盖”旧任务。
+- 记不清有哪些任务时用 `job_list(vm=..., state="running")` 查，不要凭空猜 `job_id`。
 
 ### 4.4 上传/下载文件
 
